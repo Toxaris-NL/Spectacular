@@ -1,0 +1,40 @@
+# Copy to spectacular.toml. Every key is optional; these are the defaults.
+
+[rom]
+rom48 = "roms/48.rom"          # point this at your original or OpenSE ROM file
+
+[rom.traps]                    # defaults for the original 48K ROM; disabled for unknown ROMs
+ld_bytes  = 0x0556
+sa_bytes  = 0x04C2
+print_a   = 0x0010
+key_input = 0x10A8
+
+[machine]
+model = "48k"
+contention = false             # enabled in milestone 14
+
+[tape]
+load_mode = "accelerated"      # realtime | accelerated | instant
+show_loading = true            # show border stripes and the screen while loading
+autostart = true               # type LOAD "" when a tape is opened at the BASIC prompt
+
+[video]
+border = "normal"              # none | small | normal | full
+smooth = false
+palette_normal = 0xD7
+palette_bright = 0xFF
+
+[input]
+keyboard_mode = "symbolic"     # symbolic | positional
+type_hold_frames = 3
+type_gap_frames = 2
+
+[joystick]
+kempston = true
+kempston_decode_mask = 0xE0    # port & mask == 0
+sinclair1 = false
+sinclair2 = false
+cursor = false
+
+[control]
+listen = "127.0.0.1:7878"      # used by `spectacular serve --listen`

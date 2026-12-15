@@ -1,0 +1,13 @@
+[package]
+name = "spectacular-text"
+description = "Spectacular screen-to-text: font glyph matching and optional OCR."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+spectacular-core = { path = "../spectacular-core" }

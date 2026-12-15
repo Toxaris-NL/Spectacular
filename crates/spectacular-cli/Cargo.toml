@@ -1,0 +1,19 @@
+[package]
+name = "spectacular-cli"
+description = "Spectacular headless CLI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "spectacular"
+path = "src/main.rs"
+
+[dependencies]
+spectacular-core = { path = "../spectacular-core" }
+spectacular-formats = { path = "../spectacular-formats" }
+spectacular-control = { path = "../spectacular-control" }

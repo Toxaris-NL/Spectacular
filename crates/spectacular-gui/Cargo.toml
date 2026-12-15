@@ -1,0 +1,19 @@
+[package]
+name = "spectacular-gui"
+description = "Spectacular desktop GUI (egui)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "spectacular-gui"
+path = "src/main.rs"
+
+[dependencies]
+spectacular-core = { path = "../spectacular-core" }
+spectacular-control = { path = "../spectacular-control" }
+# eframe, cpal, gilrs, rfd are added in milestone 4 (see docs/ARCHITECTURE.md)

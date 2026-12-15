@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+.idea/
+.vscode/
+
+# Downloaded test data and tools (see scripts/fetch-testdata.*)
+/testdata/singlesteptests/
+/testdata/z80test/
+/testdata/fuse/
+/tools/z88dk/
+/testdata/output/
+
+# ROMs: the original Sinclair ROM is NOT committed. See roms/README.md
+/roms/*
+!/roms/README.md
+/docs/reference/external/
+!/testdata/README.md
