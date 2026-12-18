@@ -84,6 +84,23 @@ impl Machine {
 
 `MachineConfig` selects the model (48K first), tape load mode, joystick wiring and ROM choice.
 
+### Implemented portable snapshots (M6)
+
+`Machine::snapshot()` captures one coherent portable value without touching the CPU bus or
+advancing time. `Machine::restore_snapshot(&snapshot)` validates before committing, preserving
+ROM, palette, border dimensions, user breakpoint definitions/IDs and trace configuration.
+The portable value and pure SNA/Z80 codecs live in formats, re-exported as
+`spectacular_core::formats`; formats never depends on core.
+
+Restore creates fresh CPU execution state, installs encoded registers/RAM/border, releases
+keys, clears queued input and ROM-input-helper state, and clears old trace entries and PC-hit
+suppression. WZ/Q/P, HALT, EI delay and the NMI edge latch reset. ULA beeper/MIC, events and
+raster history reset; a full screen is rendered immediately from restored RAM without CPU
+execution. The new absolute timeline starts at v3's frame phase or zero, with completed
+frame/FLASH count zero and the next frame target aligned to 69,888 T-states. SNA/v1/v2 have
+no encoded frame phase. This is intentionally not the full internal `State` persistence
+sketched above; no private fields or sidecars extend the standard formats.
+
 ## Application architecture
 
 ```

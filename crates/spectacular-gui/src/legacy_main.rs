@@ -11,7 +11,7 @@ use spectacular_control::{
     config::{AppConfig, HostKey},
     host_keyboard::{HostKeyMapper, KeyChange},
     rom::load_48k_rom,
-    session::{Session, SessionError},
+    session::{Command, Reply, Session, SessionError},
 };
 use spectacular_core::{input_queue::InputError, ula::Framebuffer};
 use std::{
@@ -258,6 +258,21 @@ impl SpectacularApp {
         };
 
         match load_file(&path) {
+            Ok(ImportedFile::Snapshot(snapshot)) => {
+                let result = self
+                    .session
+                    .as_ref()
+                    .ok_or(spectacular_control::session::CommandError::WorkerStopped)
+                    .and_then(|session| session.command(Command::RestoreSnapshot(snapshot)));
+                match result {
+                    Ok(Reply::Completed) => {
+                        self.clear_reported_error();
+                        self.release_keys(event_loop);
+                    }
+                    Ok(reply) => self.report_error(format!("unexpected snapshot reply: {reply:?}")),
+                    Err(error) => self.report_error(error),
+                }
+            }
             Ok(ImportedFile::BasicListing(listing)) => {
                 let result = self
                     .session

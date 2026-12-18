@@ -18,6 +18,7 @@
 - rustzx: https://github.com/rustzx/rustzx (ZX Spectrum emulator written in Rust).
 
 ## Spectrum
+- ZX Spectrum Vault: https://github.com/ZXSpectrumVault
 - World of Spectrum FAQ reference section (file formats, hardware): https://worldofspectrum.org/faq/reference/
   - TZX format: https://worldofspectrum.org/TZXformat.html **(verify URL; the spec is also mirrored by other sites)**
   - Z80 snapshot format: https://worldofspectrum.org/faq/reference/z80format.htm

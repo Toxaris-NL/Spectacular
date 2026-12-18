@@ -140,6 +140,15 @@ impl Default for Ula {
 }
 
 impl Ula {
+    pub(crate) fn restore_snapshot(&mut self, memory: &Memory, border: u8) {
+        let mut restored = Self::with_border_size(self.border_size);
+        restored.palette = self.palette.clone();
+        restored.border_color = border;
+        restored.frame_start_border_color = border;
+        restored.render_frame(memory, 0, u64::from(TSTATES_PER_FRAME_48K), 0);
+        *self = restored;
+    }
+
     /// Creates a ULA with the requested visible border dimensions.
     pub fn with_border_size(border_size: BorderSize) -> Self {
         let width = usize::from(border_size.left) + SCREEN_WIDTH + usize::from(border_size.right);

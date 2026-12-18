@@ -14,10 +14,171 @@ use crate::memory::{Memory, MemoryError, ROM_SIZE};
 use crate::ula::{BorderSize, Framebuffer, Palette, SpeakerEvent, Ula};
 use crate::z80::{disassemble, Cpu, InterruptLines, Regs};
 use crate::TSTATES_PER_FRAME_48K;
+use spectacular_formats::{
+    snapshot::{Snapshot, SnapshotRegisters},
+    FormatError,
+};
 use std::{error::Error, fmt};
 
 const FRAME_INTERRUPT_TSTATES_48K: u32 = 32;
 const ROM_KEY_INPUT_ADDRESS_48K: u16 = 0x10A8;
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use spectacular_formats::snapshot::{Snapshot, SnapshotRegisters};
+
+    fn image() -> Snapshot {
+        let mut snapshot = Snapshot {
+            regs: SnapshotRegisters {
+                af: 0x1234,
+                bc: 0x5678,
+                de: 0x9ABC,
+                hl: 0xDEF0,
+                af_alt: 0x1122,
+                bc_alt: 0x3344,
+                de_alt: 0x5566,
+                hl_alt: 0x7788,
+                ix: 0x9900,
+                iy: 0xAABB,
+                sp: 0xFF00,
+                pc: 0x8000,
+                i: 0x3F,
+                r: 0xFE,
+                iff1: false,
+                iff2: true,
+                im: 2,
+            },
+            border: 5,
+            frame_phase: Some(17472),
+            ..Snapshot::default()
+        };
+        snapshot.ram[0] = 0x80;
+        snapshot.ram[0x1800] = 7;
+        // LD A,0; LD (0x4000),A; JP 0x8000.
+        snapshot.ram[0x4000..0x4008].copy_from_slice(&[0x3E, 0, 0x32, 0, 0x40, 0xC3, 0, 0x80]);
+        snapshot
+    }
+
+    #[test]
+    fn capture_and_both_encoders_do_not_modify_the_machine() {
+        let mut machine = Machine::new([0xA5; ROM_SIZE]);
+        machine.restore_snapshot(&image()).unwrap();
+        machine.cpu.regs.halted = true;
+        machine.cpu.regs.ei_pending = true;
+        machine.cpu.regs.wz = 0x1234;
+        machine.key(Key::Space, true);
+        machine.type_text("HELLO").unwrap();
+        let before = machine.clone();
+        let captured = machine.snapshot();
+        spectacular_formats::sna::write(&captured).unwrap();
+        spectacular_formats::z80::write(&captured).unwrap();
+        assert_eq!(machine, before);
+        assert_eq!(captured, image());
+    }
+
+    #[test]
+    fn restore_resets_execution_input_and_trace_but_preserves_user_configuration() {
+        let mut machine = Machine::with_border_size(
+            [0xA5; ROM_SIZE],
+            BorderSize {
+                left: 1,
+                right: 2,
+                top: 3,
+                bottom: 4,
+            },
+        );
+        let mut palette = Palette::default();
+        palette.colors[5] = [1, 2, 3];
+        machine.set_palette(palette);
+        machine.set_trace_capacity(Some(2)).unwrap();
+        machine.cpu.step_with_interrupts(
+            &mut crate::bus::FlatBus::default(),
+            InterruptLines {
+                nmi: true,
+                int_data: None,
+            },
+        );
+        machine.cpu.regs.wz = 123;
+        machine.cpu.regs.q = 1;
+        machine.cpu.regs.p = true;
+        machine.cpu.regs.halted = true;
+        machine.cpu.regs.ei_pending = true;
+        machine.step();
+        assert!(!machine.trace_entries().is_empty());
+        let id = machine.add_pc_breakpoint(0x8000).unwrap();
+        let watch = machine
+            .add_watchpoint(AccessKind::MemoryWrite, 0x4000)
+            .unwrap();
+        assert!(machine.check_pc_breakpoint(0x8000).is_some());
+        let breakpoints = machine.breakpoints();
+        machine.key(Key::Space, true);
+        machine.type_text("TEST").unwrap();
+        machine.key_request_pending = true;
+        machine.ula.write_port(0xFE, 1, 0x1F);
+        machine.active_frame_target = Some(69888);
+        machine.frames_rendered = 99;
+
+        machine.restore_snapshot(&image()).unwrap();
+        assert_eq!(machine.snapshot(), image());
+        assert_eq!(machine.peek(0), 0xA5);
+        assert_eq!(machine.breakpoints(), breakpoints);
+        assert_eq!(machine.keyboard, Keyboard::default());
+        assert_eq!(machine.input_queue, InputQueue::default());
+        assert!(!machine.key_request_pending);
+        assert!(machine.trace_entries().is_empty());
+        assert_eq!(machine.tstates(), 17472);
+        assert_eq!(machine.frames_rendered, 0);
+        assert_eq!(machine.active_frame_target, None);
+        assert!(!machine.speaker_level() && !machine.mic_level());
+        assert!(machine.take_speaker_events().is_empty());
+        let regs = machine.regs();
+        assert_eq!(
+            (regs.wz, regs.q, regs.p, regs.halted, regs.ei_pending),
+            (0, 0, false, false, false)
+        );
+        let mut reset_cpu = Cpu::new();
+        reset_cpu.regs = regs;
+        assert_eq!(machine.cpu, reset_cpu);
+        assert_eq!(machine.framebuffer().width(), 259);
+        assert_eq!(machine.framebuffer().pixel(0, 0), Some([1, 2, 3]));
+        assert_eq!(machine.framebuffer().pixel(1, 3), Some([0xD7; 3]));
+        assert_eq!(
+            machine.debugger_step(),
+            Some(StopReason::ProgramCounterBreakpoint {
+                breakpoint_id: id,
+                address: 0x8000,
+            })
+        );
+        machine.remove_breakpoint(id);
+        machine.remove_breakpoint(watch);
+        machine.step();
+        assert_eq!(machine.trace_entries().len(), 1);
+        machine.run_frame();
+        assert_eq!(machine.peek(0x4000), 0);
+        assert_eq!(machine.framebuffer().pixel(1, 3), Some([0; 3]));
+        assert_eq!(machine.frames_rendered, 1);
+    }
+
+    #[test]
+    fn invalid_restore_is_transactional_and_absent_phase_starts_at_zero() {
+        let mut machine = Machine::new([0; ROM_SIZE]);
+        machine.key(Key::A, true);
+        machine.run_frame();
+        let before = machine.clone();
+        let mut snapshot = image();
+        snapshot.regs.im = 3;
+        assert!(machine.restore_snapshot(&snapshot).is_err());
+        assert_eq!(machine, before);
+        snapshot.regs.im = 2;
+        snapshot.frame_phase = Some(69888);
+        assert!(machine.restore_snapshot(&snapshot).is_err());
+        assert_eq!(machine, before);
+        snapshot.frame_phase = None;
+        machine.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(machine.tstates(), 0);
+    }
+}
 
 /// An error setting invalid processor registers through the debugger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +219,82 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// Capture all standard snapshot fields at the current instruction boundary.
+    ///
+    /// Does not advance time, touch the CPU bus or modify hidden execution state.
+    pub fn snapshot(&self) -> Snapshot {
+        let regs = &self.cpu.regs;
+        Snapshot {
+            regs: SnapshotRegisters {
+                af: regs.af,
+                bc: regs.bc,
+                de: regs.de,
+                hl: regs.hl,
+                af_alt: regs.af_,
+                bc_alt: regs.bc_,
+                de_alt: regs.de_,
+                hl_alt: regs.hl_,
+                ix: regs.ix,
+                iy: regs.iy,
+                sp: regs.sp,
+                pc: regs.pc,
+                i: regs.i,
+                r: regs.r,
+                iff1: regs.iff1,
+                iff2: regs.iff2,
+                im: regs.im,
+            },
+            ram: self.memory.snapshot_ram(),
+            border: self.ula.border_color(),
+            frame_phase: Some(self.frame_tstate()),
+        }
+    }
+
+    /// Restore validated portable state without executing an instruction.
+    ///
+    /// Preserves ROM, palette, border dimensions, breakpoints and trace capacity.
+    /// Resets hidden CPU/ULA latches, input, trace entries and frame history.
+    /// The new timeline starts at the encoded phase, or zero when absent.
+    /// Validation errors leave the complete machine unchanged.
+    pub fn restore_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), FormatError> {
+        snapshot.validate()?;
+        let regs = &snapshot.regs;
+        let mut cpu = Cpu::new();
+        cpu.regs = Regs {
+            af: regs.af,
+            bc: regs.bc,
+            de: regs.de,
+            hl: regs.hl,
+            af_: regs.af_alt,
+            bc_: regs.bc_alt,
+            de_: regs.de_alt,
+            hl_: regs.hl_alt,
+            ix: regs.ix,
+            iy: regs.iy,
+            sp: regs.sp,
+            pc: regs.pc,
+            i: regs.i,
+            r: regs.r,
+            iff1: regs.iff1,
+            iff2: regs.iff2,
+            im: regs.im,
+            ..Regs::default()
+        };
+        let ram = snapshot.ram.clone();
+        self.cpu = cpu;
+        self.memory.replace_ram(ram);
+        self.ula.restore_snapshot(&self.memory, snapshot.border);
+        self.input_queue = InputQueue::default();
+        self.keyboard = Keyboard::default();
+        self.debugger.reset_execution();
+        self.tstates = u64::from(snapshot.frame_phase.unwrap_or(0));
+        self.next_frame_tstate = u64::from(TSTATES_PER_FRAME_48K);
+        self.active_frame_target = None;
+        self.frames_rendered = 0;
+        self.key_request_pending = false;
+        Ok(())
+    }
+
     /// Creates a machine from a validated 16 KiB ROM image.
     pub fn new(rom: [u8; ROM_SIZE]) -> Self {
         Self::with_border_size(rom, BorderSize::default())

@@ -1,5 +1,9 @@
 //! File formats. Pure functions from bytes to structs and back. Defensive: never panic on bad input.
-//! TAP, TZX, SNA, Z80, and SCR modules arrive with later milestones (see docs/BUILD_ORDER.md).
+//! Standard snapshots contain portable state, not the emulator's internal execution state.
+
+pub mod sna;
+pub mod snapshot;
+pub mod z80;
 
 use std::fmt;
 

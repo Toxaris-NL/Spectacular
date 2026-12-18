@@ -2879,6 +2879,9 @@ dependencies = [
 [[package]]
 name = "spectacular-core"
 version = "0.1.0"
+dependencies = [
+ "spectacular-formats",
+]
 
 [[package]]
 name = "spectacular-formats"

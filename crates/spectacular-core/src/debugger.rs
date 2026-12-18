@@ -398,6 +398,11 @@ impl Default for Debugger {
 }
 
 impl Debugger {
+    pub(crate) fn reset_execution(&mut self) {
+        self.suppressed_pc_breakpoint = None;
+        self.trace.entries.clear();
+    }
+
     pub(crate) fn breakpoints(&self) -> Vec<BreakpointInfo> {
         let mut entries: Vec<_> = self
             .pc_breakpoints

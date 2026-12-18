@@ -38,6 +38,14 @@ pub struct Memory {
 }
 
 impl Memory {
+    pub(crate) fn snapshot_ram(&self) -> Box<[u8; RAM_SIZE]> {
+        self.ram.clone()
+    }
+
+    pub(crate) fn replace_ram(&mut self, ram: Box<[u8; RAM_SIZE]>) {
+        self.ram = ram;
+    }
+
     /// Creates memory from a validated 16 KiB ROM image with zeroed RAM.
     pub fn new(rom: [u8; ROM_SIZE]) -> Self {
         Self {

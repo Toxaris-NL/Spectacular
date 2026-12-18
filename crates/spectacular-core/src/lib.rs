@@ -13,5 +13,8 @@ pub mod memory;
 pub mod ula;
 pub mod z80;
 
+/// Portable snapshot values and standard SNA/Z80 codecs.
+pub use spectacular_formats as formats;
+
 /// T-states per frame on the 48K Spectrum (224 x 312).
 pub const TSTATES_PER_FRAME_48K: u32 = 69_888;

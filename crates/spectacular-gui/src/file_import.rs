@@ -5,15 +5,19 @@ use std::{
     str::Utf8Error,
 };
 
+use spectacular_control::session::{read_snapshot_file, SnapshotFileError, SnapshotFormat};
+use spectacular_core::formats::snapshot::Snapshot;
 use spectacular_core::input_queue::{validate_text, InputError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImportedFile {
     BasicListing(String),
+    Snapshot(Snapshot),
 }
 
 #[derive(Debug)]
 pub enum FileImportError {
+    Snapshot(SnapshotFileError),
     Read { path: PathBuf, source: io::Error },
     MissingExtension,
     UnsupportedExtension(String),
@@ -25,6 +29,7 @@ pub enum FileImportError {
 impl fmt::Display for FileImportError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Snapshot(error) => write!(formatter, "{error}"),
             Self::Read { path, source } => {
                 write!(formatter, "could not read {}: {source}", path.display())
             }
@@ -46,6 +51,7 @@ impl fmt::Display for FileImportError {
 impl Error for FileImportError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Snapshot(error) => Some(error),
             Self::Read { source, .. } => Some(source),
             Self::InvalidUtf8(source) => Some(source),
             Self::UnsupportedInput(source) => Some(source),
@@ -56,8 +62,21 @@ impl Error for FileImportError {
     }
 }
 
-/// Reads and parses a selected UTF-8 BASIC listing file.
+fn snapshot_format(path: &Path) -> Option<SnapshotFormat> {
+    match path.extension()?.to_str()? {
+        extension if extension.eq_ignore_ascii_case("sna") => Some(SnapshotFormat::Sna),
+        extension if extension.eq_ignore_ascii_case("z80") => Some(SnapshotFormat::Z80),
+        _ => None,
+    }
+}
+
+/// Reads a BASIC listing or a bounded binary snapshot.
 pub fn load_file(path: &Path) -> Result<ImportedFile, FileImportError> {
+    if let Some(format) = snapshot_format(path) {
+        return read_snapshot_file(path, format)
+            .map(ImportedFile::Snapshot)
+            .map_err(FileImportError::Snapshot);
+    }
     let data = fs::read(path).map_err(|source| FileImportError::Read {
         path: path.to_path_buf(),
         source,
@@ -67,6 +86,17 @@ pub fn load_file(path: &Path) -> Result<ImportedFile, FileImportError> {
 
 /// Parses file contents according to the selected path's extension.
 pub fn parse_contents(path: &Path, data: &[u8]) -> Result<ImportedFile, FileImportError> {
+    if let Some(format) = snapshot_format(path) {
+        return format
+            .decode(data)
+            .map(ImportedFile::Snapshot)
+            .map_err(|source| {
+                FileImportError::Snapshot(SnapshotFileError::Format {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            });
+    }
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -91,6 +121,31 @@ pub fn parse_contents(path: &Path, data: &[u8]) -> Result<ImportedFile, FileImpo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spectacular_core::formats::{sna, snapshot::Snapshot, z80};
+
+    #[test]
+    fn snapshot_extensions_dispatch_binary_data_without_utf8_decoding() {
+        let mut state = Snapshot::default();
+        state.regs.sp = 0xFF00;
+        state.regs.pc = 0x8000;
+        state.ram[0] = 255;
+        for (path, bytes) in [
+            ("game.SnA", sna::write(&state).unwrap()),
+            ("game.Z80", z80::write(&state).unwrap()),
+        ] {
+            let ImportedFile::Snapshot(imported) = parse_contents(Path::new(path), &bytes).unwrap()
+            else {
+                panic!("expected binary snapshot");
+            };
+            assert_eq!(imported.regs.pc, 0x8000);
+            assert_eq!(imported.ram[0], 255);
+            assert!(matches!(
+                parse_contents(Path::new(path), &[0xFF; 20]),
+                Err(FileImportError::Snapshot(_))
+            ));
+        }
+    }
+
     #[test]
     fn normalizes_line_endings_and_submits_a_final_unterminated_line() {
         let imported = parse_contents(Path::new("listing.TXT"), b"10 PRINT \"HI\"\r\nRUN")
@@ -122,7 +177,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_file_extensions() {
-        for path in ["program.tap", "game.sna", "game.z80"] {
+        for path in ["program.tap", "program.tzx", "game.szx"] {
             let extension = Path::new(path)
                 .extension()
                 .and_then(|extension| extension.to_str())

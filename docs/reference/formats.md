@@ -76,23 +76,56 @@ pilot count 8063 if the first byte < 128 (header) else 3223 (data). Default paus
 | 25 | interrupt mode |
 | 26 | border colour (0-7) |
 
-PC is **not** in the header: it is on the stack (at SP). On load: PC = word at SP, SP += 2. On save (48K): push PC onto the stack first (SP -= 2, write PC into RAM
-at SP), then SP in the header points to it; this modifies two RAM bytes (which is why SNA saving traditionally used NMI/RETN semantics).
-128K SNA: 49,179 bytes + 4 extra bytes (PC u16, last write to 0x7FFD, TR-DOS ROM flag), then the remaining 16K banks (total 131,103 or 147,487 bytes). **(verify)**
+PC is **not** in the header: recover the little-endian word at saved SP and add two to SP, wrapping at 65536.
+Export subtracts two from SP and puts PC in those two bytes of the exported RAM, never the live machine.
+Both addresses must be RAM: original SP=0 exports at 0xFFFE and is valid; original SP=0x4000 or 0x4001
+cannot be saved. Saved SP=0xFFFF cannot be loaded because the second PC byte would be in ROM.
+The overwritten bytes are not erased on load. IFF1 is restored from IFF2, so unequal interrupt flip-flops
+cannot round-trip. No CPU instruction is executed to perform the restore.
+
+128K SNA adds PC, paging and TR-DOS fields after the first RAM image, then remaining banks
+(131,103 or 147,487 total bytes). It is outside M6 and rejected rather than truncated to 48K.
+SNA does not encode timing, hidden CPU latches or complete ULA state.
+
+Layout and stack semantics checked against the
+[World of Spectrum SNA reference](https://worldofspectrum.org/faq/reference/formats.htm) on 2026-12-18.
 
 ## Z80
 
 Header (all versions, 30 bytes): A, F, C, B, L, H, PC (u16, 0 means v2/v3), SP (u16), I, R (bit 7 stored in byte 12), byte 12 flags (bit 0 = R bit 7, bits 1-3 border colour,
-bit 4 SamRam, bit 5 = data compressed for v1; if byte 12 == 255 treat as 1), E, D, C', B', E', D', L', H', A', F', IY, IX, IFF1 (non-zero = EI),
-IFF2, byte 29 (bits 0-1 interrupt mode, bit 2 issue 2, bit 3 double interrupt frequency, bits 4-5 video sync, bits 6-7 joystick type). **(verify offsets/field order against the spec)**
+bit 4 SamRom for v1, bit 5 = data compressed for v1; if byte 12 == 255 treat as 1), E, D, C', B', E', D', L', H', A', F', IY, IX, IFF1 (non-zero = EI),
+IFF2, byte 29 (bits 0-1 interrupt mode, bit 2 issue 2, bit 3 double interrupt frequency, bits 4-5 video sync, bits 6-7 joystick type).
+The main AF pair is bytes 0=A, 1=F (not a little-endian word); alternate AF likewise uses A',F'.
+BC/HL/PC/SP start at 2/4/6/8; DE/BC'/DE'/HL' at 13/15/17/19; IY/IX at 23/25; IFF1/IFF2 at 27/28.
+Byte 11 contributes only R bits 0-6. Interrupt mode 3 is invalid.
 
 - **v1**: header (PC non-zero) followed by 48K of RAM, compressed if flagged, with end marker `00 ED ED 00`.
 - **v2/v3**: PC field is 0. Bytes 30-31 = additional header length (23 for v2, 54 or 55 for v3); then extension: PC (u16), hardware mode (byte 34), last OUT to 0x7FFD (byte 35), Interface 1 ROM flag,
-  emulation flags, last OUT to 0xFFFD, 16 AY register bytes, and (v3) T-state counters and extra flags. Hardware mode values differ between v2 and v3 (48K = 0 in both; 128K = 3 in v2, 4 in v3). **(verify)**
+  emulation flags, last OUT to 0xFFFD, 16 AY register bytes, and (v3) T-state counters and extra flags.
+  Base-header flag bits 4 and 5 are ignored for these versions.
 - After the header: memory blocks `[length: u16][page: u8][data]`. `length` 0xFFFF means 16,384 bytes uncompressed. 48K pages: **4 = 0x8000-0xBFFF, 5 = 0xC000-0xFFFF, 8 = 0x4000-0x7FFF**. 128K: page `n + 3` is RAM bank `n`.
 - **Compression** (RLE): `ED ED nn bb` = byte `bb` repeated `nn` times. A single `ED` is stored literally, and the byte after a single `ED` must not start a run (encoder rule).
   Runs of 5 or more are compressed (`ED`-bytes runs of 2 or more must be). v1 blocks end with `00 ED ED 00`; v2/v3 blocks do not (length gives the end).
-- Write only v3 (48K first). Read v1/v2/v3.
+- M6 accepts mode 0 (48K), mode 1 (48K+Interface 1 when its ROM is not paged), and v3 mode 3
+  (48K+MGT when not paged). Mode 3 in v2 is 128K and unsupported. Byte 37 bit 7 converts a
+  48K model to 16K and is unsupported; bit 2 requests AY hardware, also outside M6.
+  Paged expansion ROMs and extra ROM/RAM page blocks are rejected, not silently discarded.
+  Version 3 byte 59 is MGT paging, byte 60 Multiface paging; bytes 61/62 describe the lower
+  memory halves (0xFF means ROM, 0 means RAM). Normal 48K has ROM in both halves.
+- V3 timing: little-endian word at 55 is the low down-counter (0..17471), byte 57 is the
+  rotating quarter index (0..3, starting at 3). For frame phase `t` in 0..69888,
+  `low = 17471 - t % 17472`, `high = (t / 17472 + 3) % 4`.
+  Inverse: `t = ((high + 1) % 4) * 17472 + (17471 - low)`.
+- Write v3 with a 54-byte extension, standard 48K mode and exactly three RAM pages. Compress each
+  page independently; use raw 0xFFFF if compression is not smaller. Read v1/v2/v3; require the
+  v1 compressed end marker and exact decompressed sizes. Reject zero-count runs, trailing payload,
+  missing/duplicate pages and truncated blocks. Input is capped at 256 KiB; decoded RAM is fixed at 48K.
+- Only v3 records frame phase. None of these formats preserves HALT, EI delay, WZ/Q/P, queued input,
+  debugger state, FLASH frame count or partial-frame raster history. These are portable snapshots,
+  not exact internal-machine persistence.
+
+Header offsets, version rules, RLE and timing checked against the
+[World of Spectrum Z80 reference](https://worldofspectrum.org/faq/reference/z80format.htm) on 2026-12-18.
 
 ## SCR
 

@@ -5,6 +5,11 @@ use spectacular_core::{
         AccessKind, BreakpointId, BreakpointInfo, DebuggerFrameResult, DebuggerRun,
         DisassemblyLine, StopReason, TraceEntry, MAX_DEBUGGER_BATCH_STEPS,
     },
+    formats::{
+        self,
+        snapshot::{Snapshot, MAX_SNAPSHOT_SIZE},
+        FormatError,
+    },
     input_queue::InputError,
     keyboard::Key,
     machine::{Machine, RegisterError},
@@ -15,7 +20,8 @@ use spectacular_core::{
 use std::{
     collections::VecDeque,
     error::Error,
-    fmt, fs, io,
+    fmt, fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, RecvTimeoutError, Sender},
@@ -105,6 +111,10 @@ pub enum RegisterBool {
 /// Typed debugger request processed serially by the session worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// Captures all portable snapshot fields at one instruction boundary.
+    CaptureSnapshot,
+    /// Restores portable state atomically and leaves execution paused.
+    RestoreSnapshot(Snapshot),
     /// Reads a byte without advancing the machine.
     Peek { address: u16 },
     /// Writes RAM without advancing the machine.
@@ -163,6 +173,8 @@ pub enum Command {
 /// Typed result for a debugger command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
+    /// Coherent portable register/RAM/ULA state.
+    Snapshot(Snapshot),
     /// The command completed without a data result.
     Completed,
     /// A memory byte.
@@ -194,6 +206,8 @@ pub enum Reply {
 /// An error returned while processing a typed debugger command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandError {
+    /// A portable snapshot was invalid.
+    Snapshot(FormatError),
     /// The session worker stopped before replying.
     WorkerStopped,
     /// Another resumable debugger target is already active.
@@ -211,6 +225,7 @@ pub enum CommandError {
 impl fmt::Display for CommandError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Snapshot(error) => write!(formatter, "snapshot restore failed: {error}"),
             Self::WorkerStopped => formatter.write_str("session worker stopped before replying"),
             Self::RunAlreadyActive => {
                 formatter.write_str("a debugger run target is already active")
@@ -231,12 +246,108 @@ impl fmt::Display for CommandError {
 impl Error for CommandError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Snapshot(error) => Some(error),
             Self::Debugger(error) => Some(error),
             Self::Memory(error) => Some(error),
             Self::Registers(error) => Some(error),
             Self::WorkerStopped | Self::RunAlreadyActive | Self::InvalidMemoryRange { .. } => None,
         }
     }
+}
+
+/// Standard portable snapshot file encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotFormat {
+    /// 48K SNA, with PC stored in exported RAM below SP.
+    Sna,
+    /// Read Z80 v1/v2/v3 and write standard 48K v3.
+    Z80,
+}
+
+impl SnapshotFormat {
+    /// Decode a bounded snapshot image without touching a session.
+    pub fn decode(self, bytes: &[u8]) -> Result<Snapshot, FormatError> {
+        match self {
+            Self::Sna => formats::sna::read(bytes),
+            Self::Z80 => formats::z80::read(bytes),
+        }
+    }
+
+    /// Encode captured portable state without modifying the source machine.
+    pub fn encode(self, snapshot: &Snapshot) -> Result<Vec<u8>, FormatError> {
+        match self {
+            Self::Sna => formats::sna::write(snapshot),
+            Self::Z80 => formats::z80::write(snapshot),
+        }
+    }
+}
+
+/// A path-aware failure while reading, decoding or exporting a snapshot.
+#[derive(Debug)]
+pub enum SnapshotFileError {
+    /// Capturing or restoring session state failed.
+    Command(CommandError),
+    /// File access failed.
+    Io { path: PathBuf, source: io::Error },
+    /// The file's state cannot be decoded or encoded.
+    Format { path: PathBuf, source: FormatError },
+    /// The worker replied with an unexpected result.
+    UnexpectedReply,
+}
+
+impl fmt::Display for SnapshotFileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(error) => write!(formatter, "snapshot command failed: {error}"),
+            Self::Io { path, source } => {
+                write!(formatter, "snapshot file {}: {source}", path.display())
+            }
+            Self::Format { path, source } => {
+                write!(formatter, "snapshot {}: {source}", path.display())
+            }
+            Self::UnexpectedReply => formatter.write_str("unexpected snapshot command reply"),
+        }
+    }
+}
+
+impl Error for SnapshotFileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Command(error) => Some(error),
+            Self::Io { source, .. } => Some(source),
+            Self::Format { source, .. } => Some(source),
+            Self::UnexpectedReply => None,
+        }
+    }
+}
+
+impl From<CommandError> for SnapshotFileError {
+    fn from(error: CommandError) -> Self {
+        Self::Command(error)
+    }
+}
+
+/// Read no more than the supported input limit plus one byte, then decode.
+pub fn read_snapshot_file(
+    path: &Path,
+    format: SnapshotFormat,
+) -> Result<Snapshot, SnapshotFileError> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take((MAX_SNAPSHOT_SIZE + 1) as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|source| SnapshotFileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    format
+        .decode(&bytes)
+        .map_err(|source| SnapshotFileError::Format {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 /// Output encoding for a memory dump.
@@ -296,7 +407,7 @@ impl From<CommandError> for MemoryDumpError {
 /// The latest published view of a running session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSnapshot {
-    /// Number of frames rendered since this session started.
+    /// Number of frames rendered since session creation or the last snapshot load.
     pub frame_number: u64,
     /// Most recently rendered framebuffer.
     pub framebuffer: Arc<Framebuffer>,
@@ -405,6 +516,42 @@ impl Session {
         reply_receiver
             .recv()
             .map_err(|_| CommandError::WorkerStopped)?
+    }
+
+    /// Capture once, then encode and write outside the worker/core.
+    pub fn save_snapshot(
+        &self,
+        path: impl AsRef<Path>,
+        format: SnapshotFormat,
+    ) -> Result<(), SnapshotFileError> {
+        let captured = match self.command(Command::CaptureSnapshot)? {
+            Reply::Snapshot(snapshot) => snapshot,
+            _ => return Err(SnapshotFileError::UnexpectedReply),
+        };
+        let path = path.as_ref();
+        let output = format
+            .encode(&captured)
+            .map_err(|source| SnapshotFileError::Format {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        fs::write(path, output).map_err(|source| SnapshotFileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Read and validate outside the worker, then restore and publish paused.
+    pub fn load_snapshot(
+        &self,
+        path: impl AsRef<Path>,
+        format: SnapshotFormat,
+    ) -> Result<(), SnapshotFileError> {
+        let snapshot = read_snapshot_file(path.as_ref(), format)?;
+        match self.command(Command::RestoreSnapshot(snapshot))? {
+            Reply::Completed => Ok(()),
+            _ => Err(SnapshotFileError::UnexpectedReply),
+        }
     }
 
     /// Writes a validated memory range to a raw binary or address-labelled hex file.
@@ -537,6 +684,7 @@ fn run_worker(
                     reply: sender,
                 } => {
                     let was_running = running;
+                    let restoring = matches!(&command, Command::RestoreSnapshot(_));
                     let result = handle_debugger_command(
                         &mut machine,
                         command,
@@ -544,6 +692,13 @@ fn run_worker(
                         &mut active_run,
                         &mut debug_stop,
                     );
+                    if restoring && result.is_ok() {
+                        pending_text.clear();
+                        input_error = None;
+                        frame_number = 0;
+                        next_frame = Instant::now();
+                        wait_for_frame_deadline = true;
+                    }
                     if !was_running && running {
                         next_frame = Instant::now();
                         wait_for_frame_deadline = true;
@@ -609,6 +764,16 @@ fn handle_debugger_command(
     debug_stop: &mut Option<StopReason>,
 ) -> Result<Reply, CommandError> {
     match command {
+        Command::CaptureSnapshot => Ok(Reply::Snapshot(machine.snapshot())),
+        Command::RestoreSnapshot(snapshot) => {
+            machine
+                .restore_snapshot(&snapshot)
+                .map_err(CommandError::Snapshot)?;
+            *running = false;
+            *active_run = None;
+            *debug_stop = None;
+            Ok(Reply::Completed)
+        }
         Command::Peek { address } => Ok(Reply::Byte(machine.peek(address))),
         Command::Poke { address, value } => machine
             .poke(address, value)
@@ -830,6 +995,171 @@ fn publish(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn snapshot_capture_is_coherent_while_running() {
+        let session = Session::spawn([0; ROM_SIZE]).unwrap();
+        let mut state = spectacular_core::formats::snapshot::Snapshot::default();
+        state.regs.pc = 0x8000;
+        // INC A; LD (0x4000),A; JP 0x8000.
+        state.ram[0x4000..0x4007].copy_from_slice(&[0x3C, 0x32, 0, 0x40, 0xC3, 0, 0x80]);
+        session.command(Command::RestoreSnapshot(state)).unwrap();
+        session.command(Command::Resume).unwrap();
+        for _ in 0..32 {
+            let Reply::Snapshot(captured) = session.command(Command::CaptureSnapshot).unwrap()
+            else {
+                panic!("expected portable snapshot");
+            };
+            let a = captured.regs.af.to_be_bytes()[0];
+            let expected = if captured.regs.pc == 0x8001 {
+                a.wrapping_sub(1)
+            } else {
+                a
+            };
+            assert_eq!(captured.ram[0], expected);
+            assert!(session.snapshot().unwrap().running);
+        }
+        session.shutdown().unwrap();
+    }
+
+    #[test]
+    fn snapshot_restore_publishes_paused_and_discards_pending_input() {
+        let session = Session::spawn([0; ROM_SIZE]).unwrap();
+        session.type_text("OLD".into()).unwrap();
+        session.key(Key::Space, true).unwrap();
+        session
+            .command(Command::SetTraceCapacity { capacity: Some(4) })
+            .unwrap();
+        session.command(Command::Step).unwrap();
+        session
+            .command(Command::AddPcBreakpoint {
+                address: 0x9999,
+                condition: None,
+            })
+            .unwrap();
+        let breakpoints = session.command(Command::ListBreakpoints).unwrap();
+        session
+            .command(Command::RunUntil { address: 0x9998 })
+            .unwrap();
+        let mut image = spectacular_core::formats::snapshot::Snapshot::default();
+        image.regs.pc = 0x8000;
+        image.ram[0x1800] = 7;
+        image.ram[0] = 0x80;
+        image.ram[0x4000..0x4003].copy_from_slice(&[0xC3, 0, 0x80]);
+        assert_eq!(
+            session.command(Command::RestoreSnapshot(image.clone())),
+            Ok(Reply::Completed)
+        );
+        let published = session.snapshot().unwrap();
+        assert!(!published.running);
+        assert!(!published.input_waiting);
+        assert_eq!(published.input_error, None);
+        assert_eq!(published.debug_stop, None);
+        assert_eq!(published.frame_number, 0);
+        assert_eq!(published.framebuffer.pixel(48, 48), Some([0xD7; 3]));
+        assert_eq!(
+            session.command(Command::TraceEntries).unwrap(),
+            Reply::Trace(vec![])
+        );
+        assert_eq!(
+            session.command(Command::ListBreakpoints).unwrap(),
+            breakpoints
+        );
+        // No old active target survives restoration.
+        assert_eq!(session.command(Command::StepOver), Ok(Reply::RunStarted));
+        session.command(Command::RestoreSnapshot(image)).unwrap();
+        assert!(!session.snapshot().unwrap().running);
+        session.shutdown().unwrap();
+    }
+
+    #[test]
+    fn invalid_snapshot_does_not_cancel_worker_execution_state() {
+        let mut machine = Machine::new([0; ROM_SIZE]);
+        machine.type_text("A").unwrap();
+        let before = machine.clone();
+        let mut running = true;
+        let mut active = Some(machine.begin_run_until(0x8000));
+        let before_active = active.clone();
+        let mut stop = Some(StopReason::Paused { address: 0 });
+        let mut bad = machine.snapshot();
+        bad.regs.im = 3;
+        assert!(handle_debugger_command(
+            &mut machine,
+            Command::RestoreSnapshot(bad),
+            &mut running,
+            &mut active,
+            &mut stop,
+        )
+        .is_err());
+        assert_eq!(machine, before);
+        assert!(running);
+        assert_eq!(active, before_active);
+        assert_eq!(stop, Some(StopReason::Paused { address: 0 }));
+    }
+
+    #[test]
+    fn snapshot_files_round_trip_and_report_failures_without_mutation() {
+        let session = Session::spawn([0; ROM_SIZE]).unwrap();
+        let mut image = spectacular_core::formats::snapshot::Snapshot::default();
+        image.regs.pc = 0x8000;
+        image.regs.sp = 0xFF00;
+        image.frame_phase = Some(23456);
+        image.ram[0x4000..0x4003].copy_from_slice(&[0xC3, 0, 0x80]);
+        session
+            .command(Command::RestoreSnapshot(image.clone()))
+            .unwrap();
+        let before = session.command(Command::CaptureSnapshot).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("spectacular-snapshot-{}.bin", std::process::id()));
+        for format in [SnapshotFormat::Sna, SnapshotFormat::Z80] {
+            session.save_snapshot(&path, format).unwrap();
+            let decoded = read_snapshot_file(&path, format).unwrap();
+            session.load_snapshot(&path, format).unwrap();
+            let Reply::Snapshot(captured) = session.command(Command::CaptureSnapshot).unwrap()
+            else {
+                panic!("expected snapshot");
+            };
+            let mut expected = decoded;
+            expected.frame_phase = Some(expected.frame_phase.unwrap_or(0));
+            assert_eq!(captured, expected);
+            session
+                .command(Command::RestoreSnapshot(image.clone()))
+                .unwrap();
+        }
+        fs::remove_file(&path).unwrap();
+        let missing = path.with_extension("missing");
+        let error = session
+            .load_snapshot(&missing, SnapshotFormat::Z80)
+            .unwrap_err();
+        assert!(matches!(error, SnapshotFileError::Io { .. }));
+        assert!(error.to_string().contains(&missing.display().to_string()));
+        assert!(matches!(
+            session.save_snapshot(std::env::temp_dir(), SnapshotFormat::Z80),
+            Err(SnapshotFileError::Io { .. })
+        ));
+        fs::write(&path, vec![0; MAX_SNAPSHOT_SIZE + 1]).unwrap();
+        assert!(matches!(
+            session.load_snapshot(&path, SnapshotFormat::Z80),
+            Err(SnapshotFileError::Format { .. })
+        ));
+        fs::write(&path, [0; 20]).unwrap();
+        assert!(session.load_snapshot(&path, SnapshotFormat::Sna).is_err());
+        assert_eq!(session.command(Command::CaptureSnapshot).unwrap(), before);
+        session
+            .command(Command::SetRegister16 {
+                register: Register16::Sp,
+                value: 0x4000,
+            })
+            .unwrap();
+        let before = session.command(Command::CaptureSnapshot).unwrap();
+        assert!(matches!(
+            session.save_snapshot(&path, SnapshotFormat::Sna),
+            Err(SnapshotFileError::Format { .. })
+        ));
+        assert_eq!(session.command(Command::CaptureSnapshot).unwrap(), before);
+        fs::remove_file(path).unwrap();
+        session.shutdown().unwrap();
+    }
 
     fn wait_for(
         session: &Session,

@@ -75,14 +75,17 @@ Specs: `debugger`.
 
 Done when: break at a PC, step, edit memory while running (visible effect), resume; all operable through `Command`s as well as the GUI.
 
-## M6. SNA and Z80 snapshots  [ ]
+## M6. SNA and Z80 snapshots  [x]
 
 Specs: `fmt-sna`, `fmt-z80`.
 
 - Read: SNA (48K), Z80 v1/v2/v3 (48K, incl. compression). Write: Z80 v3, SNA.
 - Memory/state dump as snapshot from the debugger.
 
-Done when: round-trip tests (`state -> file -> state`) are exact; a known game snapshot loads and runs; the written file loads in another emulator (manual check).
+Done when: round-trip tests (`state -> file -> state`) are exact for format-representable state,
+with documented SNA PC-stack RAM changes and IFF normalization (not hidden CPU/ULA state);
+a known game snapshot loads and runs; the written SNA and Z80 v3 files load in another emulator
+(manual check). See [snapshot tests and fidelity](TESTING.md#m6-snapshots).
 
 ## M7. Tape: TAP load with on-screen loading  [ ]
 

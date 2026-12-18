@@ -15,7 +15,7 @@ use spectacular_control::{
     rom::load_48k_rom,
     session::{
         Command, MemoryDumpFormat, Register16, Register8, RegisterBool, Reply, Session,
-        SessionError, SessionSnapshot,
+        SessionError, SessionSnapshot, SnapshotFormat,
     },
 };
 use spectacular_core::{
@@ -81,6 +81,7 @@ enum Message {
     ToggleBorder,
     ToggleFullscreen,
     OpenListing,
+    SaveSnapshot(SnapshotFormat),
     ReleaseKeys,
     BreakpointAddress(String),
     BreakpointCondition(String),
@@ -127,6 +128,7 @@ struct SpectacularApp {
     fullscreen: bool,
     window_id: Option<window::Id>,
     reported_input_error: Option<InputError>,
+    snapshot_status: Option<String>,
     error: Option<String>,
 }
 
@@ -160,6 +162,7 @@ impl SpectacularApp {
             fullscreen: false,
             window_id: None,
             reported_input_error: None,
+            snapshot_status: None,
             error: None,
         };
         app.refresh_disassembly();
@@ -201,6 +204,10 @@ impl SpectacularApp {
 
     fn handle_event(&mut self, event: Event) -> Task<Message> {
         match event {
+            Event::Window(window::Event::FileDropped(path)) => {
+                self.open_path(Some(&path));
+                Task::none()
+            }
             Event::Window(window::Event::Unfocused) => {
                 self.release_keys();
                 Task::none()
@@ -570,14 +577,40 @@ impl SpectacularApp {
     }
 
     fn open_listing(&mut self) {
-        let Some(path) = FileDialog::new()
+        let path = FileDialog::new()
             .set_title("Open Spectrum file")
+            .add_filter("Spectrum files", &["txt", "sna", "z80"])
+            .add_filter("Snapshots", &["sna", "z80"])
             .add_filter("BASIC listings", &["txt"])
-            .pick_file()
-        else {
+            .pick_file();
+        self.open_path(path.as_deref());
+    }
+
+    fn open_path(&mut self, path: Option<&Path>) {
+        let Some(path) = path else {
             return;
         };
-        match load_file(&path) {
+        match load_file(path) {
+            Ok(ImportedFile::Snapshot(snapshot)) => {
+                let result = self
+                    .session
+                    .as_ref()
+                    .ok_or(spectacular_control::session::CommandError::WorkerStopped)
+                    .and_then(|session| session.command(Command::RestoreSnapshot(snapshot)));
+                match result {
+                    Ok(Reply::Completed) => {
+                        self.error = None;
+                        self.release_keys();
+                        self.refresh();
+                        self.refresh_registers();
+                        self.snapshot_status = Some(format!("Loaded {} (paused)", path.display()));
+                    }
+                    Ok(reply) => {
+                        self.report_error(format!("unexpected snapshot restore reply: {reply:?}"))
+                    }
+                    Err(error) => self.report_error(error),
+                }
+            }
             Ok(ImportedFile::BasicListing(listing)) => {
                 let result = self
                     .session
@@ -590,6 +623,36 @@ impl SpectacularApp {
                 }
             }
             Err(error) => self.report_error(format!("{}: {error}", path.display())),
+        }
+    }
+
+    fn save_snapshot(&mut self, format: SnapshotFormat) {
+        let extension = match format {
+            SnapshotFormat::Sna => "sna",
+            SnapshotFormat::Z80 => "z80",
+        };
+        let path = FileDialog::new()
+            .set_title("Save portable snapshot")
+            .add_filter("Snapshot", &[extension])
+            .set_file_name(format!("snapshot.{extension}"))
+            .save_file();
+        self.save_snapshot_to_path(path.as_deref(), format);
+    }
+
+    fn save_snapshot_to_path(&mut self, path: Option<&Path>, format: SnapshotFormat) {
+        let Some(path) = path else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
+            self.report_error("session worker stopped");
+            return;
+        };
+        match session.save_snapshot(path, format) {
+            Ok(()) => {
+                self.error = None;
+                self.snapshot_status = Some(format!("Saved {}", path.display()));
+            }
+            Err(error) => self.report_error(error),
         }
     }
 
@@ -618,6 +681,7 @@ impl SpectacularApp {
     }
 
     fn report_error(&mut self, error: impl ToString) {
+        self.snapshot_status = None;
         let message = error.to_string();
         eprintln!("Spectacular GUI: {message}");
         self.error = Some(message);
@@ -682,6 +746,7 @@ fn update(app: &mut SpectacularApp, message: Message) -> Task<Message> {
         }
         Message::ToggleFullscreen => return app.toggle_fullscreen(),
         Message::OpenListing => app.open_listing(),
+        Message::SaveSnapshot(format) => app.save_snapshot(format),
         Message::ReleaseKeys => app.release_keys(),
         Message::BreakpointAddress(value) => app.breakpoint_address = value,
         Message::BreakpointCondition(value) => app.breakpoint_condition = value,
@@ -741,7 +806,7 @@ fn view(app: &SpectacularApp) -> Element<'_, Message> {
             "Fullscreen"
         })
         .on_press(Message::ToggleFullscreen),
-        button("Open listing").on_press(Message::OpenListing),
+        button("Open file").on_press(Message::OpenListing),
     ]
     .spacing(8);
 
@@ -943,6 +1008,12 @@ fn view(app: &SpectacularApp) -> Element<'_, Message> {
             ]
             .spacing(6),
         )
+        .push(text("Portable snapshots").size(18))
+        .push(button("Save Z80 v3 (preferred)").on_press(Message::SaveSnapshot(SnapshotFormat::Z80)))
+        .push(button("Save SNA").on_press(Message::SaveSnapshot(SnapshotFormat::Sna)))
+        .push(text("SNA stores PC in two RAM stack bytes; IFF1 reloads from IFF2.").size(14))
+        .push(text("Neither format saves hidden CPU/ULA state. Details: docs/TESTING.md, M6 snapshots.").size(14))
+        .push(text(app.snapshot_status.as_deref().unwrap_or("")).size(14))
         .push(text("Trace (256 instructions)").size(18))
         .push(
             row![
@@ -1172,6 +1243,80 @@ mod tests {
     use super::*;
     use spectacular_control::config::KeyboardConfig;
     use spectacular_core::{machine::Machine, memory::ROM_SIZE};
+
+    #[test]
+    fn snapshot_open_drop_save_and_cancellation_use_session_state() {
+        let session = Session::spawn([0; ROM_SIZE]).unwrap();
+        let mut app =
+            SpectacularApp::new(session, HostKeyMapper::new(KeyboardConfig::default())).unwrap();
+        let mut state = spectacular_core::formats::snapshot::Snapshot::default();
+        state.regs.pc = 0x8000;
+        state.regs.sp = 0xFF00;
+        state.ram[0] = 0x80;
+        state.ram[0x1800] = 7;
+        state.ram[0x4000..0x4003].copy_from_slice(&[0xC3, 0, 0x80]);
+        let path = std::env::temp_dir().join(format!(
+            "spectacular-gui-snapshot-{}.Z80",
+            std::process::id()
+        ));
+        std::fs::write(&path, SnapshotFormat::Z80.encode(&state).unwrap()).unwrap();
+        let _ = update(
+            &mut app,
+            Message::UiEvent(Event::Window(window::Event::FileDropped(path.clone()))),
+        );
+        assert_eq!(app.registers.pc, 0x8000);
+        assert!(app
+            .disassembly
+            .iter()
+            .any(|line| line.address == 0x8000 && line.text.starts_with("JP")));
+        assert!(!app.snapshot.running);
+        assert_eq!(app.snapshot.framebuffer.pixel(48, 48), Some([0xD7; 3]));
+        assert!(app.error.is_none());
+        app.session
+            .as_ref()
+            .unwrap()
+            .command(Command::SetRegister16 {
+                register: Register16::Pc,
+                value: 0x4000,
+            })
+            .unwrap();
+        app.open_path(Some(&path));
+        assert_eq!(app.registers.pc, 0x8000);
+        let before = app
+            .session
+            .as_ref()
+            .unwrap()
+            .command(Command::CaptureSnapshot)
+            .unwrap();
+        app.open_path(None);
+        app.save_snapshot_to_path(None, SnapshotFormat::Z80);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .command(Command::CaptureSnapshot)
+                .unwrap(),
+            before
+        );
+        app.save_snapshot_to_path(Some(&path), SnapshotFormat::Sna);
+        assert_eq!(std::fs::read(&path).unwrap().len(), 49_179);
+        assert!(app.snapshot_status.as_deref().unwrap().contains("Saved"));
+        app.save_snapshot_to_path(Some(&std::env::temp_dir()), SnapshotFormat::Z80);
+        assert!(app.error.as_deref().unwrap().contains("snapshot"));
+        assert!(app.snapshot_status.is_none());
+        std::fs::write(&path, [0; 20]).unwrap();
+        app.open_path(Some(&path));
+        assert!(app.error.is_some());
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .command(Command::CaptureSnapshot)
+                .unwrap(),
+            before
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn register_edit_preserves_other_registers_and_trace_records_steps() {

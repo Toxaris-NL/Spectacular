@@ -110,6 +110,136 @@ reached within the requested frame count. With the licensed 48K ROM, the resulti
 match [`crates/spectacular-cli/tests/golden/typed_basic.png`](../crates/spectacular-cli/tests/golden/typed_basic.png)
 pixel for pixel.
 
+## M6 snapshots
+
+The formats crate's `sna` tests use a handcrafted header and RAM image, not writer-generated
+input, and check exact output header bytes:
+
+```text
+cargo test -p spectacular-formats
+```
+
+SNA files are exactly 49,179 bytes. Export stores PC in two bytes below SP in the exported
+RAM only, leaving the source unchanged. Reload retains those PC bytes, increments saved SP
+by two modulo 65,536, and restores both interrupt flip-flops from IFF2. Original SP=0 is
+valid; original SP=0x4000/0x4001 cannot be exported because PC would overlap ROM. Saved
+SP=0xFFFF is invalid on import. The tests cover these boundaries, every stored register,
+border, invalid fields, truncation and rejection of extended non-48K SNA files.
+
+Exactness means format-representable state, not equality of the complete emulator:
+hidden CPU latches, timing absent from the format, input and debugger state are not encoded.
+No private extensions or sidecars are used.
+
+Z80 tests independently construct raw/compressed v1 and page-based v2/v3 images (23/54/55-byte
+extensions). They check page order, exact registers including R's separate high bit, byte-12
+compatibility, lone ED, ED-heavy/generated data, output bounds, terminators, truncation,
+missing/duplicate/unknown pages and unsupported hardware. V3 writer tests inspect header/page
+bytes independently and check both raw fallback and compression. Timing expectations cover both
+ends of all four 17,472-T-state quarters, including frame phase 0 and 69,887.
+
+Supported extended hardware is ordinary 48K and unpaged 48K+Interface 1/MGT configurations.
+16K/128K/SamRam, active expansions/AY and additional page types are rejected with typed errors.
+V3 preserves phase within a 69,888-T-state frame; v1/v2 have no frame phase. An absent phase
+is written as frame start in v3. See [the format reference](reference/formats.md) for verified
+offsets and version-specific mode numbers. Slice and file input limits are 256 KiB; decoded
+RAM is always exactly 48K.
+
+Core snapshot tests compare the complete machine before/after capture and both encoders.
+Restore tests dirty hidden CPU/NMI state, keyboard/input queues, trace, frame state and ULA
+outputs, then verify deterministic reset, preserved ROM/palette/border dimensions/breakpoints,
+and immediate screen reconstruction. Invalid state leaves the complete machine unchanged.
+A restored RAM program executes and changes the rendered screen on the next frame.
+
+```text
+cargo test -p spectacular-core
+```
+
+Loading resets WZ/Q/P, HALT, EI delay and NMI latch; stale input, trace entries and PC-hit
+suppression are cleared. Trace capacity and user breakpoints remain. Beeper/MIC and raster
+history reset; the screen is rebuilt from RAM. Absolute time starts at v3's saved frame phase
+or zero; frame/FLASH count restarts at zero. These defaults do not inherit the previous program.
+
+All clients use `Command::CaptureSnapshot` -> `Reply::Snapshot` and
+`Command::RestoreSnapshot(snapshot)` -> `Reply::Completed`. Capture is one instruction-boundary
+operation even while running, not separate register/memory reads. Successful restore publishes
+a paused session before replying, cancels step-over/run-until and clears pending scripted text,
+input errors and obsolete stop reasons. Failed restore leaves execution and input unchanged.
+The published frame counter restarts at zero after load.
+
+Host-side examples (import `Session` and `SnapshotFormat` from `spectacular_control::session`):
+`session.save_snapshot("state.z80", SnapshotFormat::Z80)` and
+`session.load_snapshot("state.sna", SnapshotFormat::Sna)`. Z80 export is always v3.
+`read_snapshot_file(path, format)` is also available for clients that dispatch file types.
+File reads consume at most 256 KiB plus one overflow-detection byte before decoding, even if a
+file changes size. Filesystem/codec errors identify the path. Saving does not pause or push PC
+onto the live stack; encoding and disk I/O occur outside the worker/core.
+
+`cargo test -p spectacular-control` covers coherent running captures, paused publication, target
+cancellation, pending-input/trace cleanup, invalid restore, both file exports/imports, oversized
+and unreadable input, invalid SNA stack export and unwritable destinations. CPU oracle tests
+remain ignored unless explicitly requested.
+
+The default GUI's Open file button or Ctrl+O accepts `.txt`, `.sna` and `.z80`; snapshot drops
+use the same dispatcher. Successful snapshot loads remain paused. Run explicitly to continue.
+In the scrollable debugger's Portable snapshots section, Save Z80 v3 (preferred) or Save SNA
+opens a destination dialog. SNA's stack/IFF warning is shown beside these controls; neither
+format saves hidden internal state. Cancellation does nothing; errors appear in the debugger,
+and a Saved status appears only after the write succeeds. Existing listing input and raw/hex
+dump controls are retained.
+
+M6 automated validation on Windows (2026-12-18): `cargo fmt --all -- --check`,
+`cargo build --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and
+`cargo test --workspace` passed: 197 fast tests, six ignored oracle/golden tests not run.
+Existing Cargo manifest warnings about unused dependencies in control/text remain unchanged.
+No CPU execution implementation changed. Linux runtime behavior was not verified for M6.
+
+Native validation on Windows: after the user launched the app from the repository, Ctrl+O
+and the native file dialog loaded a synthetic Z80 v3 image paused at PC=0x8000, SP=0xFF00,
+frame count zero, with the expected cyan border and reconstructed screen. The user confirmed
+Open/Run/Pause, both snapshot exports and reloading the exports. Register/disassembly refresh
+and the error/cancellation state paths also pass GUI-state tests. Desktop background clicks
+did not activate canvas-only buttons; those checks rely on the user's confirmation, not
+automated pointer actions. After a three-byte invalid Z80 file was submitted through the native
+dialog, the user confirmed the truncated-file error was visible, the screen was preserved,
+and canceling Open left the state unchanged. The unwritable-export error is verified by the
+GUI-state test, not a native dialog check. Existing listing-import and raw/hex-dump tests pass;
+the native display and debugger use software rendering.
+
+The existing local `testdata/speccysnake.z80` is 7,621 bytes, SHA-256
+`213BE58AB5A863D27D17930079B46AA87ABC0856CC17FB5EE5B100AD789951B0`.
+Its v3 header declares hardware mode 6 (128K+MGT), outside M6's 48K support.
+The user confirmed the local game files were legally obtained; SpeccySnake's specific source/license
+is unknown. It is not accepted as the known-game fixture and was not copied or modified.
+
+Known-game acceptance on Windows (2026-12-18): the user supplied `testdata/Freddy.z80`
+(Freddy) from the [IF Archive Spectrum games collection](https://www.ifarchive.org/indexes/if-archive/games/spectrum/)
+and confirmed it loads and advances after explicitly pressing Run in Spectacular. This is
+user-observed execution, not an automated gameplay check. The file is 9,495 bytes, Z80 v2
+(23-byte extension), hardware mode 0 (48K), SHA-256
+`D97C7780472FB20D26DBE38E954080F77FAD89D9F445CB84C27F13F942C53DE7`.
+It remains outside version control. The user confirmed legal acquisition; a redistribution
+license was not independently verified, and the fixture is not bundled.
+
+Interoperability acceptance (2026-12-18): the user tested both exported SNA and Z80 v3 files
+in Fuse on Windows and confirmed that both display correctly and resume execution. The user
+described Fuse as the latest version; its exact version number was not recorded. This is a
+user-reported manual check, not automated evidence or an independent register-by-register
+comparison. Encoded register equality is covered by the automated codec tests above; the
+documented SNA stack/IFF effects and omitted internal state still apply.
+
+Final M6 acceptance review (2026-12-18):
+
+| Delta spec | Evidence |
+|---|---|
+| `fmt-sna` | Independent layout/stack/validation tests, representable-state round trips, and manual Fuse import/resume. |
+| `fmt-z80` | Independent version/page/RLE/timing tests, generated-data round trips, Freddy execution, and manual Fuse v3 import/resume. |
+| `debugger` | Core/session tests for coherent capture, transactional restoration, deterministic resets and file errors; native export checks. |
+| `gui` | Import/drop/cancellation/error and retained-workflow tests, plus user-confirmed native load/run/save/reload and malformed-input checks. |
+
+M6 acceptance is complete with the standard-format limitations documented above. Strict
+OpenSpec validation passed. No 128K support, private full-state format, tape support or M7 work
+was added. Exact Fuse version and Linux runtime validation remain unrecorded.
+
 ## Desktop GUI
 
 Start the native window with:
@@ -157,7 +287,7 @@ Trace Enable / clear starts a fresh 256-instruction ring; Disable clears and dis
 show pre-instruction address and bytes and post-instruction registers, oldest first. To dump memory,
 enter a start address and length in hexadecimal, choose Dump raw or Dump hex, and select a file.
 Raw dumps contain bytes only; hex dumps use addressed rows. Errors are shown in the panel.
-SNA/Z80 snapshot handling is deferred to M6.
+SNA/Z80 snapshot handling is described in [M6 snapshots](#m6-snapshots).
 
 M5 validation on Windows: `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` passed.

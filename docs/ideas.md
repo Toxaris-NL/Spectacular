@@ -5,4 +5,5 @@
 - incorporate rom in build
 - make a selection possible in gui to select the ROM to be used
 - support currah speech
-- add https://github.com/ZXSpectrumVault to sources for information
+- make it possible to record a session (DZX format?)
+- allow to roll back 10 seconds
