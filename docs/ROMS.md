@@ -11,9 +11,37 @@ You have two:
 | Original Sinclair 48K ROM | Best compatibility, the reference for all timing and loader behaviour. Amstrad has historically permitted distribution with emulators under conditions (keep the copyright notice, not for hardware use). Check current terms before putting it in a public repo. Keep it out of git by default. |
 | OpenSE BASIC | Open-source replacement ROM. Good for a redistributable default and for tests that should not depend on the original. Not byte-compatible: ROM routine addresses (LD-BYTES, SA-BYTES, print routines) differ in places. |
 
-## Consequences for traps
+## Implemented instant tape assistance (M7)
 
-The tape traps (LD-BYTES, SA-BYTES) and the key-request / print hooks use ROM addresses. These are defined **per ROM** in config:
+Only the original Sinclair 48K image is recognized for instant loading. Its SHA-256 is
+`D55DAA439B673B0E3F5897F99AC37ECB45F974D1862B4DADB85DEC34AF99CB42`;
+the dependency-free core checks its entire 16 KiB with FNV-1a-64
+(`0A927C36965E6E82`) plus verified loader instructions, once at construction.
+This identifies compatibility, not authenticity or security. ROM memory is immutable.
+Modified/unknown ROMs, including unverified OpenSE images, use pulses even in instant mode.
+
+The real LD-BYTES entry at `0x0556` performs setup. Assistance is considered at its
+post-setup wait point `0x056B`, not on PC alone. It requires Play, pilot phase, matching
+flag/exact payload length/checksum, saved input AF', disabled interrupts, an intact cleanup
+stack and a non-wrapping RAM destination not overlapping that stack. VERIFY must already
+match RAM and never writes it. Failure to qualify leaves the real ROM to handle the transfer.
+
+Successful assistance consumes one block, advances IX, exhausts DE and sets carry, then rejoins
+the actual RET at `0x05E2` and cleanup at `0x053F`. Cleanup restores border, checks BREAK,
+enables interrupts and returns normally. Timing, R/WZ/Q, scratch pairs and incidental flags
+are not cycle-exact promises. Single stepping (`step` or `debugger_step`), tracing and bus
+watchpoints disable assistance; entry/wait/return PC breakpoints remain observable.
+
+Addresses and ABI were checked against the local image and the
+[annotated LD-BYTES](https://skoolkit.ca/disassemblies/rom/asm/1366.html) /
+[SA/LD-RET](https://skoolkit.ca/disassemblies/rom/asm/1343.html) disassembly.
+See [executed comparison tests](TESTING.md#m7-tap-loading).
+
+### Future per-ROM configuration sketch (not implemented)
+
+Shared configuration currently accepts the ROM path, not `[rom.traps]`. The example below
+is a future design only; SA-BYTES recording and print hooks are not M7 features.
+The existing keyboard-input request detector still uses the fixed original-ROM address `0x10A8`.
 
 ```toml
 [rom]
@@ -26,9 +54,8 @@ print_a  = 0x0010  # RST 0x10 entry
 key_input = 0x10A8
 ```
 
-At startup the machine checks the ROM (length, and a checksum for known ROMs) and picks matching defaults. For unknown ROMs it disables traps
-and uses real-time tape loading and the polling heuristic for key requests.
-Verify all trap addresses against a disassembly of the ROM actually used (the ROM is in `roms/`).
+Any future per-ROM trap addresses must be verified against the actual image, not guessed
+from an original-ROM address table.
 
 ## 128K (later)
 

@@ -110,6 +110,209 @@ reached within the requested frame count. With the licensed 48K ROM, the resulti
 match [`crates/spectacular-cli/tests/golden/typed_basic.png`](../crates/spectacular-cli/tests/golden/typed_basic.png)
 pixel for pixel.
 
+## M7 TAP loading
+
+`cargo test -p spectacular-formats` includes four TAP tests using handcrafted length prefixes,
+all four standard header types and independent register-sized field values. They verify binary
+names, arbitrary flags, retained checksum errors, empty media, malformed/trailing data, generated
+malformed inputs and both sides of the 16 MiB / 4,096-block limits. No downloaded tape or ROM
+is needed for these fast tests. The public parser is `spectacular_core::formats::tap::read`
+(or `spectacular_formats::tap::read`); only fully validated structural data is returned.
+TAP writing remains M10. Integration acceptance and fidelity limits are recorded below.
+
+`cargo test -p spectacular-core --test tape` independently checks both pilot counts, every
+sync/data half-pulse (MSB first, including checksum), and the final-edge settling interval
+(1 ms retained level, then 999 ms low within the one-second pause). It checks exact boundaries,
+arbitrary advancement chunks across blocks, stop/resume/rewind/selection, empty/end-of-tape
+errors and rejection of mode changes while playing. No ROM or host timing is used.
+
+`cargo test -p spectacular-core --test tape_machine` executes IN across an EAR edge,
+combines selected keyboard rows, checks odd/idle ports, and accounts for memory, internal
+and I/O cycles in both normal and debugger execution. Debugger peeks/pokes, inspection and
+zero-step batches leave tape time unchanged; stopped tape remains frozen while CPU runs.
+Capture and both portable encoders leave the complete machine unchanged. Failed restore
+is transactional; successful restore preserves media/mode and stops at block zero.
+
+Fast core tests also assert non-mutating declined eligibility and that successful instant
+VERIFY performs no bus writes, including writes of identical values.
+
+Licensed-ROM comparison, executed on Windows during M7 implementation:
+
+```text
+cargo test -p spectacular-core --test tape_rom -- --include-ignored --nocapture
+5 passed; 0 failed (four normally ignored licensed-ROM tests and one fast unknown-ROM test)
+```
+
+The reference is `roms/spec48.rom`, exactly 16,384 bytes, SHA-256
+`D55DAA439B673B0E3F5897F99AC37ECB45F974D1862B4DADB85DEC34AF99CB42`.
+Tests use authored blocks and actual ROM setup/cleanup, not a bundled ROM. LOAD and VERIFY
+compare explicit RAM/IX/DE/carry/SP/border/IFF results with real pulse loading, both when
+Play precedes the call and when pressed at the wait point. Assisted calls must finish in
+under 1,000 emulated T-states after that point, so fallback-only implementations fail.
+They consume exactly one block. Modified ROMs (including a change outside the loader),
+unknown ROMs, BREAK and stopped media decline; bad flag/checksum/length, unequal VERIFY
+and ROM-overlapping/wrapping destinations follow the same actual pulse-driven ROM outcome
+and time as realtime mode. Debugger single-step/step-over, trace, bus watchpoints,
+entry/wait/return PC breakpoints and a pending IM1 interrupt are exercised.
+
+`cargo test -p spectacular-control` covers the typed tape commands, coherent metadata/status,
+stopped insertion without CPU resume, invalid-command non-mutation, snapshot policy and
+preserved debugger targets. File tests cover malformed, oversized and missing files with path
+diagnostics and preservation of prior media/program. A deliberately endless reader proves that
+growing input cannot exceed the limit plus one byte. Deterministic pacing-policy/deadline tests
+cover realtime/instant, accelerated play, stop/end/pause/restore and transition rebasing without
+sleep-based speed assertions. A running accelerated session publishes frames and accepts
+Pause and Shutdown. During implementation: 39 control unit tests and three tape integration
+tests passed; four CPU oracles remained ignored in that targeted command. Clippy passed with
+an existing Cargo manifest warning for the unused `spectacular-text` dependency.
+
+Headless example using the implemented APIs (supply a legally obtained ROM and TAP path):
+
+```rust
+use spectacular_control::session::{Command, Session};
+use spectacular_core::tape::LoadMode;
+use std::{error::Error, path::Path};
+
+fn start_tape(rom: [u8; 0x4000], path: &Path) -> Result<Session, Box<dyn Error>> {
+    let session = Session::spawn(rom)?;
+    session.load_tape(path)?; // validated outside the worker; inserted stopped
+    session.command(Command::SetTapeMode(LoadMode::Realtime))?;
+    session.command(Command::PlayTape)?;
+    session.command(Command::Resume)?; // separate from Play
+    Ok(session)
+}
+```
+
+The ROM must receive `LOAD ""` through the keyboard; insertion does not type it automatically.
+Use `Command::GetTape` for `Reply::Tape` metadata, and `Session::snapshot()?.tape` for cheap
+progress. Stop retains position; Rewind and valid selection stop at a pilot start. Pausing the
+CPU freezes tape time even if transport still says Playing. Resume does not rewind. Accelerated
+mode changes host pacing only; instant assists only eligible original-ROM calls and otherwise
+uses realtime pulses. Discarding unused accelerated speaker events is temporary until M8.
+
+The default GUI's Open file / Ctrl+O and drop routes accept case-insensitive `.tap` alongside
+`.txt` / `.sna` / `.z80`. Insertion is stopped and does not reset or resume the program.
+The tape panel below the display shows mode/transport, phase, raw-byte position and block
+T-state progress. Scroll the block list for header type/name/length/parameters or raw sizes;
+nonprintable name bytes are escaped and bad checksums warned, not repaired.
+
+Enter `LOAD ""` on the Spectrum (J in keyword mode produces LOAD), choose a mode while stopped,
+then Play. Press Run separately if the CPU is paused. Play after Stop resumes from the saved pulse;
+Rewind and selecting a block stop at its pilot start. End-of-tape never wraps; rewind or
+select before playing again. Realtime uses normal pacing; accelerated keeps the real pulses
+and display updates without frame waits. Instant skips assisted blocks' progressive effects
+and falls back to realtime pulses for unsupported loaders/transfers. It is not cycle-exact
+debug stepping. Legacy GUI remains buildable but has no tape controls and reports that TAP
+requires the default frontend.
+
+GUI-state tests cover open/drop, cancel, malformed-input preservation, transport, modes,
+selection, end/rewind, binary names and retained listing/snapshot/debugger behavior.
+
+### Native Windows acceptance
+
+After the user launched the built default GUI, desktop automation opened the exported authored
+sample through the native file dialog and observed six blocks, Accelerated mode and Stopped
+transport with zero elapsed tape time; the existing BASIC machine remained running. The panel
+showed header metadata, mode/transport buttons and block/phase/progress.
+
+The user confirmed the following native checks passed:
+
+- Realtime and accelerated each finish with `M7 TAPE OK`, showing border stripes and a
+  progressively drawn screen.
+- Instant loads rapidly and reaches `M7 TAPE OK` (confirmed separately).
+- Stop/Play, CPU Pause/Run and Rewind remain responsive.
+- TAP drop, dialog cancellation and malformed-file errors preserve the existing state.
+- BASIC listing import, snapshot save/reload and debugger workflows still work.
+
+These are user-reported manual results, not automated pointer/keyboard verification.
+Desktop automation could not reliably activate canvas-only buttons or deliver repeated
+Spectrum keys; its native evidence is limited to the dialog import and observed panel state.
+Linux runtime checks have not been performed.
+
+### Real loading acceptance (automated)
+
+```text
+cargo test -p spectacular-core --test tape_loading authored_basic -- --ignored --nocapture
+```
+
+The test generates an authored six-block BASIC / code / SCREEN$ tape, boots the licensed ROM
+and enters `LOAD ""` through the keyboard (five-frame holds/releases, so consecutive quotes
+are distinct debounced keys). It checks all 6,912 screen bytes at the completion-code entry,
+an executed code marker and executed `M7 TAPE OK` character output. In realtime and accelerated
+modes, intermediate frames have a loaded screen prefix with an unfinished tail and actual
+multicolor border pixels. Accelerated emulated timing must equal realtime. Instant must finish
+in less than one quarter of the independently calculated full waveform duration and consume
+all blocks; merely finishing before the unused final pause is not sufficient.
+
+Executed Windows result:
+
+```text
+Realtime: completion, exact screen, partial=true, stripes=true; 235481001 T-states
+Accelerated: completion, exact screen, partial=true, stripes=true; 235481001 T-states
+Instant: completion, exact screen; 2289335 T-states
+Full independently calculated waveform: 238274856 T-states
+1 passed; 0 failed
+```
+
+Set `SPECTACULAR_TAPE_SAMPLE_OUT` to an output path in that command to export the authored
+TAP for native checks; this is a test-only fixture export, not the M10 production TAP writer.
+
+```text
+cargo test -p spectacular-core --test tape_loading z80doc -- --ignored --nocapture
+Z80 doc test
+Result: all tests passed.
+1479598849 emulated T-states including real TAP/ROM loading
+1 passed; 0 failed
+```
+
+This uses local `testdata/z80test/z80doc.tap` from Patrik Rak's z80test release 1.2a
+(local `changes.txt`: 2 December 2023), 14,390 bytes, SHA-256
+`4B06CE9FD517FD5F5A86D4FF2EF05A3F0AB7ED20EB075B87B0623D42FBD3E4BD`.
+Source: [raxoft/z80test](https://github.com/raxoft/z80test), local license/readme retained.
+The ROM hash is recorded above. The harness pulse-loads through the actual deck/ROM in
+accelerated mode, observes executed RST 0x10 output using PC breakpoints, and requires the
+suite banner, terminal success and no `FAILED`. The unmodified suite's seven `scroll?` prompts
+receive Y through the keyboard, released after five frames. Without those human-equivalent
+answers the first harness attempt timed out at the ROM prompt; no CPU/oracle expectations
+were changed. Execution has a 10,000,000,000-T-state deadline with PC/tape/output diagnostics.
+There is no payload injection, snapshot bootstrap or patched success state.
+
+### Final automated validation
+
+Executed on Windows after M7 implementation:
+
+```text
+cargo fmt --all -- --check
+cargo build --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+220 passed; 0 failed; 12 ignored
+cargo test --workspace -- --ignored
+12 passed; 0 failed
+openspec validate m7-tap-loading --strict
+Change 'm7-tap-loading' is valid
+```
+
+The slow run includes both licensed-ROM golden PNG tests, Fuse registers/memory/events,
+SingleStepTests registers/RAM/per-cycle activity, complete zexdoc and zexall, authored tape
+loading in all modes, the actual pulse-loaded z80doc suite, and four guarded-assist ROM tests.
+Existing documented oracle exclusions remain unchanged; no new CPU exceptions or weakened
+expectations were introduced. Cargo emits existing unused-dependency manifest warnings for
+`spectacular-text` in control and `spectacular-core` in text; the requested Clippy command
+completes successfully. Those unrelated manifests were not changed.
+
+### Final M7 acceptance review
+
+| Delta spec | Evidence |
+|---|---|
+| `fmt-tap` | Independent raw/header/checksum and malformed-input tests, exact resource boundaries and bounded host reads. |
+| `tape-deck` | Independent pulse edges/transport tests, actual IN/bus timing, transactional snapshot policy, guarded-assist ROM comparisons, all-mode real-ROM loading and unmodified z80doc completion. |
+| `gui` | Routing/state/control tests, observed native stopped insertion, and user-confirmed all-mode progressive loading, transport, file/error and retained workflows. |
+
+M7 acceptance is complete with the instant fidelity limits and native evidence attribution
+documented above. Linux runtime behavior remains unverified. No new dependencies, TAP writer,
+TZX playback or audible output were added; M8 has not been started.
+
 ## M6 snapshots
 
 The formats crate's `sna` tests use a handcrafted header and RAM image, not writer-generated
@@ -257,7 +460,8 @@ The GUI loads the ROM from the local or platform `spectacular.toml` configuratio
 at 50 Hz. The workspace requires Rust 1.100.1 or later. Iced's tiny-skia renderer uses a CPU software
 surface. Press
 F2 to toggle aspect preservation, F3 to toggle the border, and F11 to toggle full screen.
-Press Ctrl+O to open a UTF-8 `.txt` BASIC listing. Listings accept LF or CRLF endings; a final line
+Press Ctrl+O to open a `.tap` tape, `.sna`/`.z80` snapshot or UTF-8 `.txt` BASIC listing.
+Listings accept LF or CRLF endings; a final line
 without a line ending is submitted with ENTER. Unsupported characters and malformed listings are
 rejected before input is queued and reported in the debugger panel and log. In the default symbolic
 keyboard mode, shifted punctuation uses the character produced by the host keyboard; for example,

@@ -84,8 +84,8 @@ Keys must be held for several frames for the ROM keyboard scan to see them (typi
 |---|---|---|
 | 0x0010 | PRINT-A (RST 0x10) | character output, A = code. Print hook point. |
 | 0x0038 | maskable interrupt handler (IM 1) | |
-| 0x0556 | LD-BYTES | entry: A = flag byte, carry set = LOAD / reset = VERIFY, DE = length, IX = start. Exit: carry set = success. Trap point for instant load: perform the transfer, set registers/flags like the ROM would, then emulate `RET`. |
-| 0x056B / 0x056C | LD-BREAK / LD-START | inside LD-BYTES; some emulators trap here instead of the entry (verify) |
+| 0x0556 | LD-BYTES | verified entry ABI below; execute real setup before instant assistance |
+| 0x056B / 0x056C | LD-BREAK / LD-START | verified post-setup wait; M7 assistance at 0x056B rejoins real RET 0x05E2 and cleanup 0x053F |
 | 0x04C2 | SA-BYTES | entry: A = flag, IX = start, DE = length. Capture the block, emulate the exit. |
 | 0x10A8 | KEY-INPUT | called by the main/editing loops to read a key; "waiting for key" detection hook |
 | 0x15D4 | WAIT-KEY | waits for a key |
@@ -96,9 +96,30 @@ BORDCR 0x5C48 (23624), PROG 0x5C53, E-LINE 0x5C59, RAMTOP 0x5CB2 (23730), UDG 0x
 
 ## Tape pulses (standard ROM loader)
 
-T-state lengths: pilot pulse 2168, sync1 667, sync2 735, bit 0 = 2 x 855, bit 1 = 2 x 1710. Header block pilot ~8063 pulses, data block pilot ~3223 pulses.
-Standard blocks have a flag byte (0x00 header, 0xFF data), data, and an XOR checksum byte. A pause of about 1 s follows a block.
+T-state lengths: pilot pulse 2168, sync1 667, sync2 735, bit 0 = 2 x 855, bit 1 = 2 x 1710.
+Pilot count is 8063 when the flag is below 128, otherwise 3223. Bytes are MSB first, including
+the flag and stored XOR checksum. These numbers were checked against the standard-speed and
+turbo defaults in the [TZX v1.20 specification mirror](https://k1.spdns.de/Develop/Projects/zasm/Info/TZX%20format.html).
+
+TAP has no encoded pause. Spectacular uses one second (3,500,000 T-states) per block, including
+a 1 ms (3,500 T-state) settling interval at the final edge's level followed by 999 ms low.
+The standard requires at least 1 ms settling before switching low; immediately forcing low
+would erase the final checksum edge. This corrects the earlier oversimplified pause description.
 Loading reads the EAR bit (port 0xFE bit 6); the border stripes are the ROM loader writing to port 0xFE while it works.
+
+### Verified LD-BYTES ABI
+
+The original 48K ROM's entry `0x0556` takes A=flag, carry=LOAD (clear=VERIFY), IX=destination
+and DE=payload length. Setup saves AF in AF', disables interrupts and pushes cleanup `0x053F`.
+The wait point is `0x056B` (RET NZ, then CALL LD-EDGE-1). Success ends with XOR parity in H,
+CP 1 and RET at `0x05E2`. Cleanup restores the border from BORDCR (`0x5C48`), tests SPACE/BREAK,
+enables interrupts and returns. These addresses/bytes were checked against the local ROM
+(SHA-256 recorded in [ROMS.md](../ROMS.md)) and
+[annotated disassembly](https://skoolkit.ca/disassemblies/rom/asm/1366.html).
+
+M7 instant assistance only handles successful, safe matching transfers after real setup.
+It preserves the RAM/VERIFY outcome, IX/DE and success carry, not scratch-register or
+cycle-exact state; real RET/cleanup still execute. Unrecognized or unsafe cases use pulses.
 
 ## 128K (later)
 

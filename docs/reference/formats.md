@@ -11,8 +11,17 @@ A sequence of blocks: `[len: u16][data: len bytes]`. Within `data`: first byte i
 Header block (len = 19): flag 0x00, `type` (0 Program, 1 Number array, 2 Character array, 3 Code), `name` (10 bytes, space padded),
 `data_length` (u16), `param1` (u16: autostart line for Program, start address for Code), `param2` (u16: variables offset for Program, 32768 for Code), checksum.
 
-Parsing: read blocks until the input ends; a trailing partial block is an error (or tolerated with a warning in a lenient mode).
-Writing (SAVE trap): append `[len][flag][data][checksum]` for each block saved; header then data.
+Implemented parsing: read complete blocks until input ends; a partial prefix/body or a block shorter
+than flag plus checksum is a typed error, with no partial-success result. Empty input is a valid
+empty tape. Limits are 16 MiB including prefixes and 4,096 blocks; storage is allocated only after
+checking the declared body against remaining input. Bad XOR checksums are reported but retained,
+not repaired or rejected. Raw bytes, including unknown flags/types and binary names, are preserved.
+Only flag-zero, 19-byte headers with types 0-3 expose conventional header metadata.
+
+The layout was checked against the
+[World of Spectrum TAP reference](https://worldofspectrum.org/faq/reference/formats.htm).
+Writing (M10 SAVE trap, not implemented in M7): append `[len][flag][data][checksum]` for each
+block saved; header then data.
 
 ## TZX (v1.20)
 

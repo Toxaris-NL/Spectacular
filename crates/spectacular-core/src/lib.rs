@@ -10,6 +10,7 @@ pub mod input_queue;
 pub mod keyboard;
 pub mod machine;
 pub mod memory;
+pub mod tape;
 pub mod ula;
 pub mod z80;
 

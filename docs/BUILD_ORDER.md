@@ -87,7 +87,7 @@ with documented SNA PC-stack RAM changes and IFF normalization (not hidden CPU/U
 a known game snapshot loads and runs; the written SNA and Z80 v3 files load in another emulator
 (manual check). See [snapshot tests and fidelity](TESTING.md#m6-snapshots).
 
-## M7. Tape: TAP load with on-screen loading  [ ]
+## M7. Tape: TAP load with on-screen loading  [x]
 
 Specs: `tape-deck`, `fmt-tap`.  Reference: `docs/reference/formats.md` (TAP), `docs/reference/spectrum48k.md` (loader).
 
@@ -97,7 +97,7 @@ Specs: `tape-deck`, `fmt-tap`.  Reference: `docs/reference/formats.md` (TAP), `d
 - Loading screen and border stripes visible in `realtime`/`accelerated`.
 
 Done when: a sample TAP (`LOAD ""`) loads in all three modes; border stripes and the loading screen are visible during the first two; `z80test` tapes
-run and pass `z80doc`.
+run and pass `z80doc`. See [automated and native acceptance evidence](TESTING.md#m7-tap-loading).
 
 ## M8. Beeper audio  [ ]
 

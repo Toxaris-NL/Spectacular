@@ -258,6 +258,8 @@ impl SpectacularApp {
         };
 
         match load_file(&path) {
+            Ok(ImportedFile::Tape(_)) => self
+                .report_error("TAP playback controls require the default spectacular-gui frontend"),
             Ok(ImportedFile::Snapshot(snapshot)) => {
                 let result = self
                     .session

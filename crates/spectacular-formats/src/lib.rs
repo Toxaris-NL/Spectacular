@@ -3,6 +3,7 @@
 
 pub mod sna;
 pub mod snapshot;
+pub mod tap;
 pub mod z80;
 
 use std::fmt;

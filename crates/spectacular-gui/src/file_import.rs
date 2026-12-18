@@ -5,19 +5,23 @@ use std::{
     str::Utf8Error,
 };
 
-use spectacular_control::session::{read_snapshot_file, SnapshotFileError, SnapshotFormat};
-use spectacular_core::formats::snapshot::Snapshot;
+use spectacular_control::session::{
+    read_snapshot_file, read_tape_file, SnapshotFileError, SnapshotFormat, TapeFileError,
+};
+use spectacular_core::formats::{snapshot::Snapshot, tap};
 use spectacular_core::input_queue::{validate_text, InputError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImportedFile {
     BasicListing(String),
     Snapshot(Snapshot),
+    Tape(tap::Tape),
 }
 
 #[derive(Debug)]
 pub enum FileImportError {
     Snapshot(SnapshotFileError),
+    Tape(TapeFileError),
     Read { path: PathBuf, source: io::Error },
     MissingExtension,
     UnsupportedExtension(String),
@@ -30,6 +34,7 @@ impl fmt::Display for FileImportError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Snapshot(error) => write!(formatter, "{error}"),
+            Self::Tape(error) => write!(formatter, "{error}"),
             Self::Read { path, source } => {
                 write!(formatter, "could not read {}: {source}", path.display())
             }
@@ -52,6 +57,7 @@ impl Error for FileImportError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Snapshot(error) => Some(error),
+            Self::Tape(error) => Some(error),
             Self::Read { source, .. } => Some(source),
             Self::InvalidUtf8(source) => Some(source),
             Self::UnsupportedInput(source) => Some(source),
@@ -70,8 +76,19 @@ fn snapshot_format(path: &Path) -> Option<SnapshotFormat> {
     }
 }
 
-/// Reads a BASIC listing or a bounded binary snapshot.
+fn is_tap(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("tap"))
+}
+
+/// Reads a BASIC listing, bounded binary snapshot or bounded TAP.
 pub fn load_file(path: &Path) -> Result<ImportedFile, FileImportError> {
+    if is_tap(path) {
+        return read_tape_file(path)
+            .map(ImportedFile::Tape)
+            .map_err(FileImportError::Tape);
+    }
     if let Some(format) = snapshot_format(path) {
         return read_snapshot_file(path, format)
             .map(ImportedFile::Snapshot)
@@ -86,6 +103,14 @@ pub fn load_file(path: &Path) -> Result<ImportedFile, FileImportError> {
 
 /// Parses file contents according to the selected path's extension.
 pub fn parse_contents(path: &Path, data: &[u8]) -> Result<ImportedFile, FileImportError> {
+    if is_tap(path) {
+        return tap::read(data).map(ImportedFile::Tape).map_err(|source| {
+            FileImportError::Tape(TapeFileError::Format {
+                path: path.to_path_buf(),
+                source,
+            })
+        });
+    }
     if let Some(format) = snapshot_format(path) {
         return format
             .decode(data)
@@ -122,6 +147,19 @@ pub fn parse_contents(path: &Path, data: &[u8]) -> Result<ImportedFile, FileImpo
 mod tests {
     use super::*;
     use spectacular_core::formats::{sna, snapshot::Snapshot, z80};
+
+    #[test]
+    fn tap_extensions_dispatch_binary_blocks_and_keep_path_aware_errors() {
+        let path = Path::new("program.TaP");
+        let ImportedFile::Tape(tape) = parse_contents(path, &[3, 0, 0xFF, 0x42, 0xBD]).unwrap()
+        else {
+            panic!("expected binary tape");
+        };
+        assert_eq!(tape.blocks()[0].raw(), &[0xFF, 0x42, 0xBD]);
+        let error = parse_contents(path, &[3, 0, 0xFF]).unwrap_err();
+        assert!(matches!(error, FileImportError::Tape(_)));
+        assert!(error.to_string().contains("program.TaP"));
+    }
 
     #[test]
     fn snapshot_extensions_dispatch_binary_data_without_utf8_decoding() {
@@ -177,7 +215,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_file_extensions() {
-        for path in ["program.tap", "program.tzx", "game.szx"] {
+        for path in ["program.tzx", "game.szx"] {
             let extension = Path::new(path)
                 .extension()
                 .and_then(|extension| extension.to_str())

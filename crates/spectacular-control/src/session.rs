@@ -14,6 +14,7 @@ use spectacular_core::{
     keyboard::Key,
     machine::{Machine, RegisterError},
     memory::{MemoryError, ROM_SIZE},
+    tape::{LoadMode, TapeError, TapeStatus, Transport},
     ula::Framebuffer,
     z80::Regs,
 };
@@ -111,6 +112,20 @@ pub enum RegisterBool {
 /// Typed debugger request processed serially by the session worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// Replace validated tape media, stopped; do not change CPU execution state.
+    InsertTape(formats::tap::Tape),
+    /// Play or resume tape without resuming the CPU.
+    PlayTape,
+    /// Stop tape at its current pulse position.
+    StopTape,
+    /// Stop and rewind tape.
+    RewindTape,
+    /// Stop at a zero-based block's pilot start.
+    SelectTapeBlock { index: usize },
+    /// Change load policy while tape is stopped.
+    SetTapeMode(LoadMode),
+    /// Inspect coherent tape metadata and progress.
+    GetTape,
     /// Captures all portable snapshot fields at one instruction boundary.
     CaptureSnapshot,
     /// Restores portable state atomically and leaves execution paused.
@@ -173,6 +188,8 @@ pub enum Command {
 /// Typed result for a debugger command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
+    /// Coherent tape metadata/progress without copying raw media.
+    Tape(TapeInfo),
     /// Coherent portable register/RAM/ULA state.
     Snapshot(Snapshot),
     /// The command completed without a data result.
@@ -206,6 +223,8 @@ pub enum Reply {
 /// An error returned while processing a typed debugger command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandError {
+    /// A tape transport request was rejected.
+    Tape(TapeError),
     /// A portable snapshot was invalid.
     Snapshot(FormatError),
     /// The session worker stopped before replying.
@@ -225,6 +244,7 @@ pub enum CommandError {
 impl fmt::Display for CommandError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Tape(error) => write!(formatter, "tape command failed: {error}"),
             Self::Snapshot(error) => write!(formatter, "snapshot restore failed: {error}"),
             Self::WorkerStopped => formatter.write_str("session worker stopped before replying"),
             Self::RunAlreadyActive => {
@@ -246,6 +266,7 @@ impl fmt::Display for CommandError {
 impl Error for CommandError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Tape(error) => Some(error),
             Self::Snapshot(error) => Some(error),
             Self::Debugger(error) => Some(error),
             Self::Memory(error) => Some(error),
@@ -332,12 +353,8 @@ pub fn read_snapshot_file(
     path: &Path,
     format: SnapshotFormat,
 ) -> Result<Snapshot, SnapshotFileError> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| {
-            file.take((MAX_SNAPSHOT_SIZE + 1) as u64)
-                .read_to_end(&mut bytes)
-        })
+    let bytes = fs::File::open(path)
+        .and_then(|file| read_bounded(file, MAX_SNAPSHOT_SIZE))
         .map_err(|source| SnapshotFileError::Io {
             path: path.to_path_buf(),
             source,
@@ -348,6 +365,85 @@ pub fn read_snapshot_file(
             path: path.to_path_buf(),
             source,
         })
+}
+
+fn read_bounded(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Metadata for a raw tape block; binary header names remain lossless.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapeBlockInfo {
+    /// Stored flag.
+    pub flag: u8,
+    /// Bytes including flag and checksum, excluding the TAP length prefix.
+    pub raw_length: usize,
+    /// Whether the stored block XOR is zero.
+    pub checksum_valid: bool,
+    /// Recognized conventional header, if present.
+    pub header: Option<formats::tap::Header>,
+}
+
+/// Tape metadata and position from one worker instruction boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapeInfo {
+    /// Current mode, transport and emulated progress.
+    pub status: TapeStatus,
+    /// Blocks in playback order, without copying their payloads.
+    pub blocks: Vec<TapeBlockInfo>,
+}
+
+/// Path-aware tape import failure; no previous media is replaced on failure.
+#[derive(Debug)]
+pub enum TapeFileError {
+    /// A session command failed.
+    Command(CommandError),
+    /// A tape file could not be read.
+    Io { path: PathBuf, source: io::Error },
+    /// Tape structure or size is unsupported.
+    Format { path: PathBuf, source: FormatError },
+    /// The worker replied with an unexpected variant.
+    UnexpectedReply,
+}
+
+impl fmt::Display for TapeFileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(error) => write!(formatter, "tape import command failed: {error}"),
+            Self::Io { path, source } => {
+                write!(formatter, "tape file {}: {source}", path.display())
+            }
+            Self::Format { path, source } => write!(formatter, "tape {}: {source}", path.display()),
+            Self::UnexpectedReply => formatter.write_str("unexpected tape command reply"),
+        }
+    }
+}
+
+impl Error for TapeFileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Command(error) => Some(error),
+            Self::Io { source, .. } => Some(source),
+            Self::Format { source, .. } => Some(source),
+            Self::UnexpectedReply => None,
+        }
+    }
+}
+
+/// Read at most 16 MiB plus one overflow byte, then structurally validate TAP.
+pub fn read_tape_file(path: &Path) -> Result<formats::tap::Tape, TapeFileError> {
+    let bytes = fs::File::open(path)
+        .and_then(|file| read_bounded(file, formats::tap::MAX_TAP_SIZE))
+        .map_err(|source| TapeFileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    formats::tap::read(&bytes).map_err(|source| TapeFileError::Format {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Output encoding for a memory dump.
@@ -407,6 +503,8 @@ impl From<CommandError> for MemoryDumpError {
 /// The latest published view of a running session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSnapshot {
+    /// Coherent tape progress; metadata is available through `Command::GetTape`.
+    pub tape: TapeStatus,
     /// Number of frames rendered since session creation or the last snapshot load.
     pub frame_number: u64,
     /// Most recently rendered framebuffer.
@@ -458,6 +556,7 @@ impl Session {
     pub fn spawn(rom: [u8; ROM_SIZE]) -> io::Result<Self> {
         let machine = Machine::new(rom);
         let snapshot = Arc::new(RwLock::new(SessionSnapshot {
+            tape: machine.tape().status(),
             frame_number: 0,
             framebuffer: Arc::new(machine.framebuffer().clone()),
             running: false,
@@ -554,6 +653,18 @@ impl Session {
         }
     }
 
+    /// Read and validate outside the worker, then insert stopped without resetting the CPU.
+    pub fn load_tape(&self, path: impl AsRef<Path>) -> Result<(), TapeFileError> {
+        let tape = read_tape_file(path.as_ref())?;
+        match self
+            .command(Command::InsertTape(tape))
+            .map_err(TapeFileError::Command)?
+        {
+            Reply::Completed => Ok(()),
+            _ => Err(TapeFileError::UnexpectedReply),
+        }
+    }
+
     /// Writes a validated memory range to a raw binary or address-labelled hex file.
     pub fn dump_memory(
         &self,
@@ -607,6 +718,16 @@ impl Session {
     }
 }
 
+fn uncapped_tape(running: bool, tape: TapeStatus) -> bool {
+    running && tape.mode == LoadMode::Accelerated && tape.transport == Transport::Playing
+}
+
+fn rebase_tape_deadline(was_uncapped: bool, uncapped: bool, deadline: &mut Instant, now: Instant) {
+    if was_uncapped != uncapped {
+        *deadline = now;
+    }
+}
+
 fn run_worker(
     mut machine: Machine,
     commands: mpsc::Receiver<WorkerCommand>,
@@ -622,8 +743,9 @@ fn run_worker(
     let mut debug_stop = None;
 
     loop {
+        let was_uncapped = uncapped_tape(running, machine.tape().status());
         let command = if running {
-            if wait_for_frame_deadline {
+            if wait_for_frame_deadline && !was_uncapped {
                 let timeout = next_frame.saturating_duration_since(Instant::now());
                 match commands.recv_timeout(timeout) {
                     Ok(command) => Some(command),
@@ -738,6 +860,12 @@ fn run_worker(
             }
         }
 
+        let uncapped = uncapped_tape(running, machine.tape().status());
+        rebase_tape_deadline(was_uncapped, uncapped, &mut next_frame, Instant::now());
+        if was_uncapped || uncapped {
+            // M8 will route/mute audio; uncapped M7 must not retain an unused event log.
+            machine.take_speaker_events();
+        }
         if publish_state {
             publish(
                 &machine,
@@ -764,6 +892,47 @@ fn handle_debugger_command(
     debug_stop: &mut Option<StopReason>,
 ) -> Result<Reply, CommandError> {
     match command {
+        Command::InsertTape(tape) => {
+            machine.tape_mut().insert(tape);
+            Ok(Reply::Completed)
+        }
+        Command::PlayTape => machine
+            .tape_mut()
+            .play()
+            .map(|()| Reply::Completed)
+            .map_err(CommandError::Tape),
+        Command::StopTape => {
+            machine.tape_mut().stop();
+            Ok(Reply::Completed)
+        }
+        Command::RewindTape => {
+            machine.tape_mut().rewind();
+            Ok(Reply::Completed)
+        }
+        Command::SelectTapeBlock { index } => machine
+            .tape_mut()
+            .select_block(index)
+            .map(|()| Reply::Completed)
+            .map_err(CommandError::Tape),
+        Command::SetTapeMode(mode) => machine
+            .tape_mut()
+            .set_mode(mode)
+            .map(|()| Reply::Completed)
+            .map_err(CommandError::Tape),
+        Command::GetTape => Ok(Reply::Tape(TapeInfo {
+            status: machine.tape().status(),
+            blocks: machine
+                .tape()
+                .blocks()
+                .iter()
+                .map(|block| TapeBlockInfo {
+                    flag: block.flag(),
+                    raw_length: block.raw().len(),
+                    checksum_valid: block.checksum_valid(),
+                    header: block.header(),
+                })
+                .collect(),
+        })),
         Command::CaptureSnapshot => Ok(Reply::Snapshot(machine.snapshot())),
         Command::RestoreSnapshot(snapshot) => {
             machine
@@ -980,6 +1149,7 @@ fn publish(
         .write()
         .map_err(|_| SessionError::SnapshotPoisoned)?;
     *published = SessionSnapshot {
+        tape: machine.tape().status(),
         frame_number,
         framebuffer: Arc::new(machine.framebuffer().clone()),
         running,
@@ -995,6 +1165,74 @@ fn publish(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn tape_reader_caps_even_an_unending_or_growing_source() {
+        let bytes = read_bounded(io::repeat(0), formats::tap::MAX_TAP_SIZE).unwrap();
+        assert_eq!(bytes.len(), formats::tap::MAX_TAP_SIZE + 1);
+        assert!(matches!(
+            formats::tap::read(&bytes),
+            Err(FormatError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn tape_pacing_policy_and_rebasing_cover_stop_end_pause_and_restore() {
+        use spectacular_core::tape::{LoadMode, Transport};
+        let mut machine = Machine::new([0; ROM_SIZE]);
+        machine
+            .tape_mut()
+            .insert(formats::tap::read(&[2, 0, 0xFF, 0xFF]).unwrap());
+        assert!(!uncapped_tape(true, machine.tape().status()));
+        machine.tape_mut().play().unwrap();
+        assert!(uncapped_tape(true, machine.tape().status()));
+        assert!(!uncapped_tape(false, machine.tape().status()));
+        let saved = machine.snapshot();
+        machine.restore_snapshot(&saved).unwrap();
+        assert!(!uncapped_tape(true, machine.tape().status()));
+        for mode in [LoadMode::Realtime, LoadMode::Instant] {
+            machine.tape_mut().set_mode(mode).unwrap();
+            machine.tape_mut().play().unwrap();
+            assert!(!uncapped_tape(true, machine.tape().status()));
+            machine.tape_mut().stop();
+        }
+        machine.tape_mut().set_mode(LoadMode::Accelerated).unwrap();
+        machine.tape_mut().play().unwrap();
+        machine.tape_mut().advance(u64::MAX);
+        assert_eq!(machine.tape().status().transport, Transport::EndOfTape);
+        assert!(!uncapped_tape(true, machine.tape().status()));
+        let now = Instant::now();
+        for (before, after) in [(true, false), (false, true), (true, true), (false, false)] {
+            let old = now + FRAME_PERIOD * 100;
+            let mut deadline = old;
+            rebase_tape_deadline(before, after, &mut deadline, now);
+            assert_eq!(deadline, if before != after { now } else { old });
+        }
+    }
+
+    #[test]
+    fn tape_commands_preserve_an_active_debugger_target() {
+        let mut machine = Machine::new([0; ROM_SIZE]);
+        let mut running = true;
+        let mut target = Some(machine.begin_run_until(0x9000));
+        let before_target = target.clone();
+        let mut stop = None;
+        for command in [
+            Command::InsertTape(formats::tap::read(&[2, 0, 0xFF, 0xFF]).unwrap()),
+            Command::PlayTape,
+            Command::StopTape,
+            Command::RewindTape,
+            Command::SelectTapeBlock { index: 0 },
+            Command::SetTapeMode(spectacular_core::tape::LoadMode::Realtime),
+            Command::GetTape,
+        ] {
+            handle_debugger_command(&mut machine, command, &mut running, &mut target, &mut stop)
+                .unwrap();
+            assert!(running);
+            assert_eq!(target, before_target);
+            assert_eq!(stop, None);
+        }
+    }
 
     #[test]
     fn snapshot_capture_is_coherent_while_running() {

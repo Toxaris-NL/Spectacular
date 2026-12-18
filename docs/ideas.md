@@ -7,3 +7,4 @@
 - support currah speech
 - make it possible to record a session (DZX format?)
 - allow to roll back 10 seconds
+- integration with pokefinder or something like that

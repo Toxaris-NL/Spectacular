@@ -11,8 +11,9 @@ use crate::debugger::{
 use crate::input_queue::{InputError, InputQueue};
 use crate::keyboard::{Key, Keyboard};
 use crate::memory::{Memory, MemoryError, ROM_SIZE};
+use crate::tape::Deck;
 use crate::ula::{BorderSize, Framebuffer, Palette, SpeakerEvent, Ula};
-use crate::z80::{disassemble, Cpu, InterruptLines, Regs};
+use crate::z80::{disassemble, flag, Cpu, InterruptLines, Regs};
 use crate::TSTATES_PER_FRAME_48K;
 use spectacular_formats::{
     snapshot::{Snapshot, SnapshotRegisters},
@@ -209,6 +210,8 @@ pub struct Machine {
     input_queue: InputQueue,
     keyboard: Keyboard,
     memory: Memory,
+    tape: Deck,
+    original_48k_rom: bool,
     debugger: Debugger,
     ula: Ula,
     tstates: u64,
@@ -254,6 +257,7 @@ impl Machine {
     ///
     /// Preserves ROM, palette, border dimensions, breakpoints and trace capacity.
     /// Resets hidden CPU/ULA latches, input, trace entries and frame history.
+    /// Inserted tape and load mode remain; playback stops and rewinds.
     /// The new timeline starts at the encoded phase, or zero when absent.
     /// Validation errors leave the complete machine unchanged.
     pub fn restore_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), FormatError> {
@@ -287,6 +291,7 @@ impl Machine {
         self.input_queue = InputQueue::default();
         self.keyboard = Keyboard::default();
         self.debugger.reset_execution();
+        self.tape.rewind();
         self.tstates = u64::from(snapshot.frame_phase.unwrap_or(0));
         self.next_frame_tstate = u64::from(TSTATES_PER_FRAME_48K);
         self.active_frame_target = None;
@@ -307,6 +312,8 @@ impl Machine {
             input_queue: InputQueue::default(),
             keyboard: Keyboard::default(),
             memory: Memory::new(rom),
+            tape: Deck::default(),
+            original_48k_rom: original_48k_rom(&rom),
             debugger: Debugger::default(),
             ula: Ula::with_border_size(border_size),
             tstates: 0,
@@ -315,6 +322,16 @@ impl Machine {
             frames_rendered: 0,
             key_request_pending: false,
         }
+    }
+
+    /// Inspect inserted media and coherent transport/progress without advancing time.
+    pub fn tape(&self) -> &Deck {
+        &self.tape
+    }
+
+    /// Operate the deck without implicitly running or resetting the CPU.
+    pub fn tape_mut(&mut self) -> &mut Deck {
+        &mut self.tape
     }
 
     /// Replaces the ULA palette used for subsequent frames.
@@ -455,7 +472,7 @@ impl Machine {
         if let Some(reason) = self.check_pc_breakpoint(address) {
             return Some(reason);
         }
-        self.execute_debugger_instruction(address)
+        self.execute_debugger_instruction(address, false)
     }
 
     /// Creates a resumable run-until target without changing machine state.
@@ -504,7 +521,7 @@ impl Machine {
             }
 
             let interrupt_accepted = self.will_accept_interrupt();
-            let reason = self.execute_debugger_instruction(address);
+            let reason = self.execute_debugger_instruction(address, !run.is_single_step());
             run.record_step(
                 address,
                 self.cpu.regs.pc,
@@ -528,12 +545,18 @@ impl Machine {
         debugger.pc_breakpoint_before(address, &cpu.regs, |address| memory.read(address))
     }
 
-    fn execute_debugger_instruction(&mut self, address: u16) -> Option<StopReason> {
+    fn execute_debugger_instruction(
+        &mut self,
+        address: u16,
+        allow_tape_assist: bool,
+    ) -> Option<StopReason> {
         let frame_tstate = self.frame_tstate();
+        let allow_tape_assist = allow_tape_assist && self.original_48k_rom;
         let Self {
             cpu,
             keyboard,
             memory,
+            tape,
             debugger,
             ula,
             tstates,
@@ -548,12 +571,14 @@ impl Machine {
                 cpu,
                 keyboard,
                 memory,
+                tape,
                 ula,
                 tstates,
                 key_request_pending,
                 frame_tstate,
                 watchpoints,
                 trace,
+                allow_tape_assist,
             )
         };
         access_hits.into_iter().find_map(|hit| {
@@ -660,7 +685,8 @@ impl Machine {
                 return DebuggerFrameResult::Stopped(reason);
             }
             let interrupt_accepted = self.will_accept_interrupt();
-            let reason = self.execute_debugger_instruction(address);
+            let allow_tape_assist = run.as_ref().is_none_or(|run| !run.is_single_step());
+            let reason = self.execute_debugger_instruction(address, allow_tape_assist);
             if let Some(run) = run.as_deref_mut() {
                 run.record_step(
                     address,
@@ -735,12 +761,20 @@ impl Machine {
     }
 
     /// Executes one CPU instruction through the machine bus.
+    ///
+    /// Like debugger single stepping, this never uses instant tape assistance.
     pub fn step(&mut self) {
+        self.execute_instruction(false);
+    }
+
+    fn execute_instruction(&mut self, allow_tape_assist: bool) {
         let frame_tstate = self.frame_tstate();
+        let allow_tape_assist = allow_tape_assist && self.original_48k_rom;
         let Self {
             cpu,
             keyboard,
             memory,
+            tape,
             ula,
             debugger,
             tstates,
@@ -751,12 +785,14 @@ impl Machine {
             cpu,
             keyboard,
             memory,
+            tape,
             ula,
             tstates,
             key_request_pending,
             frame_tstate,
             &[],
             &mut debugger.trace,
+            allow_tape_assist,
         );
     }
 
@@ -765,12 +801,14 @@ impl Machine {
         cpu: &mut Cpu,
         keyboard: &Keyboard,
         memory: &mut Memory,
+        tape: &mut Deck,
         ula: &mut Ula,
         tstates: &mut u64,
         key_request_pending: &mut bool,
         frame_tstate: u32,
         watchpoints: &[Watchpoint],
         trace: &mut TraceBuffer,
+        allow_tape_assist: bool,
     ) -> Vec<AccessHit> {
         if cpu.regs.pc == ROM_KEY_INPUT_ADDRESS_48K && !keyboard.any_pressed() {
             *key_request_pending = true;
@@ -795,15 +833,25 @@ impl Machine {
             (address, bytes, bytes_truncated)
         });
         let mut access_hits = Vec::new();
+        let mut bus = MachineBus {
+            memory,
+            tape,
+            keyboard,
+            ula,
+            tstates,
+            watchpoints,
+            access_hits: &mut access_hits,
+        };
+        if allow_tape_assist
+            && watchpoints.is_empty()
+            && !trace.is_enabled()
+            && !(int_data.is_some() && cpu.regs.iff1 && !cpu.regs.ei_pending)
+            && assist_tape_load(&mut cpu.regs, &mut bus)
+        {
+            return access_hits;
+        }
         cpu.step_with_interrupts(
-            &mut MachineBus {
-                memory,
-                keyboard,
-                ula,
-                tstates,
-                watchpoints,
-                access_hits: &mut access_hits,
-            },
+            &mut bus,
             InterruptLines {
                 int_data,
                 nmi: false,
@@ -830,7 +878,7 @@ impl Machine {
             .active_frame_target
             .expect("begin_scheduled_frame always sets an active target");
         while self.tstates < target_tstate {
-            self.step();
+            self.execute_instruction(true);
         }
         self.complete_scheduled_frame();
     }
@@ -866,8 +914,76 @@ impl Machine {
     }
 }
 
+fn original_48k_rom(rom: &[u8; ROM_SIZE]) -> bool {
+    let fingerprint = rom.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3)
+    });
+    fingerprint == 0x0A92_7C36_965E_6E82
+        && rom[0x0556..0x055A] == [0x14, 0x08, 0x15, 0xF3]
+        && rom[0x056B..0x0571] == [0xC0, 0xCD, 0xE7, 0x05, 0x30, 0xFA]
+        && rom[0x05DF..0x05E3] == [0x7C, 0xFE, 1, 0xC9]
+}
+
+fn assist_tape_load(regs: &mut Regs, bus: &mut MachineBus<'_>) -> bool {
+    if regs.pc != 0x056B
+        || regs.halted
+        || regs.iff1
+        || regs.iff2
+        || regs.ei_pending
+        || regs.af & u16::from(flag::Z) == 0
+        || regs.af_ & u16::from(flag::Z) != 0
+        || bus.keyboard.read_port(0x7FFE) & 1 == 0
+        || !(0x4000..=0xFFFC).contains(&regs.sp)
+        || bus.memory.read(regs.sp) != 0x3F
+        || bus.memory.read(regs.sp + 1) != 0x05
+    {
+        return false;
+    }
+    let Some(block) = bus.tape.instant_block() else {
+        return false;
+    };
+    let Some(end) = regs.ix.checked_add(regs.de) else {
+        return false;
+    };
+    let load = regs.af_ & u16::from(flag::C) != 0;
+    let count = usize::from(regs.de);
+    if block.flag() != regs.af_.to_be_bytes()[0]
+        || !block.checksum_valid()
+        || block.payload().len() != count
+        || regs.ix < 0x4000
+        || (u32::from(regs.ix) < u32::from(regs.sp) + 4 && end > regs.sp)
+        || (!load
+            && block
+                .payload()
+                .iter()
+                .enumerate()
+                .any(|(offset, byte)| bus.memory.read(regs.ix + offset as u16) != *byte))
+    {
+        return false;
+    }
+    // Eligibility is read-only; only now may the transfer touch bus time or RAM.
+    if load {
+        let block_index = bus.tape.status().block_index;
+        for offset in 0..regs.de {
+            let value = bus.tape.blocks()[block_index].payload()[usize::from(offset)];
+            let address = regs.ix + offset;
+            bus.contend(address, 3);
+            bus.write(address, value);
+            bus.tick(3);
+        }
+    }
+    regs.ix = end;
+    regs.de = 0;
+    regs.af = u16::from(flag::C);
+    // Rejoin a real RET; the next boundary can still stop on its PC breakpoint.
+    regs.pc = 0x05E2;
+    bus.tape.finish_block();
+    true
+}
+
 struct MachineBus<'a> {
     memory: &'a mut Memory,
+    tape: &'a mut Deck,
     keyboard: &'a Keyboard,
     ula: &'a mut Ula,
     tstates: &'a mut u64,
@@ -907,7 +1023,10 @@ impl Bus for MachineBus<'_> {
     }
 
     fn port_in(&mut self, port: u16) -> u8 {
-        let value = self.keyboard.read_port(port);
+        let mut value = self.keyboard.read_port(port);
+        if port & 1 == 0 {
+            value = (value & !0x40) | if self.tape.ear() { 0x40 } else { 0 };
+        }
         self.record_access(AccessKind::PortInput, port, value);
         value
     }
@@ -919,6 +1038,7 @@ impl Bus for MachineBus<'_> {
 
     fn tick(&mut self, tstates: u32) {
         *self.tstates += u64::from(tstates);
+        self.tape.advance(u64::from(tstates));
     }
 }
 
@@ -928,6 +1048,102 @@ mod tests {
     use crate::debugger::{AccessKind, DebuggerFrameResult, DebuggerRunResult, StopReason};
     use crate::keyboard::Key;
     use crate::{memory::MemoryError, z80::Regs};
+
+    fn assist_candidate() -> Machine {
+        let mut machine = Machine::new([0; ROM_SIZE]);
+        machine
+            .tape
+            .set_mode(crate::tape::LoadMode::Instant)
+            .unwrap();
+        machine
+            .tape
+            .insert(spectacular_formats::tap::read(&[5, 0, 0xFF, 0x12, 0xA5, 0x5A, 0x12]).unwrap());
+        machine.tape.play().unwrap();
+        machine.cpu.regs = Regs {
+            pc: 0x056B,
+            sp: 0xFF00,
+            ix: 0x9000,
+            de: 3,
+            af: u16::from(flag::Z),
+            af_: 0xFF01,
+            ..Regs::default()
+        };
+        machine.poke(0xFF00, 0x3F).unwrap();
+        machine.poke(0xFF01, 0x05).unwrap();
+        machine
+    }
+
+    fn try_assist(machine: &mut Machine) -> (bool, Vec<AccessHit>) {
+        let mut hits = Vec::new();
+        let assisted = assist_tape_load(
+            &mut machine.cpu.regs,
+            &mut MachineBus {
+                memory: &mut machine.memory,
+                tape: &mut machine.tape,
+                keyboard: &machine.keyboard,
+                ula: &mut machine.ula,
+                tstates: &mut machine.tstates,
+                watchpoints: &machine.debugger.watchpoints,
+                access_hits: &mut hits,
+            },
+        );
+        (assisted, hits)
+    }
+
+    #[test]
+    fn instant_verify_performs_no_writes_even_of_identical_values() {
+        let mut machine = assist_candidate();
+        machine.cpu.regs.af_ = 0xFF00;
+        for (offset, byte) in [0x12, 0xA5, 0x5A].into_iter().enumerate() {
+            let address = 0x9000 + offset as u16;
+            machine.poke(address, byte).unwrap();
+            machine
+                .add_watchpoint(AccessKind::MemoryWrite, address)
+                .unwrap();
+        }
+        let memory = machine.memory.clone();
+        let (assisted, hits) = try_assist(&mut machine);
+        assert!(assisted);
+        assert!(hits.is_empty());
+        assert_eq!(machine.memory, memory);
+        assert_eq!(machine.tstates(), 0);
+    }
+
+    #[test]
+    fn declined_instant_eligibility_leaves_every_machine_field_unchanged() {
+        for scenario in 0..18 {
+            let mut machine = assist_candidate();
+            match scenario {
+                0 => machine.tape.stop(),
+                1 => machine.cpu.regs.af_ = 0x0001,
+                2 => {
+                    machine.tape.insert(
+                        spectacular_formats::tap::read(&[5, 0, 0xFF, 0x12, 0xA5, 0x5A, 0]).unwrap(),
+                    );
+                    machine.tape.play().unwrap();
+                }
+                3 => machine.cpu.regs.de = 2,
+                4 => machine.tape.advance(3223 * 2168 + 667 + 735),
+                5 => machine.cpu.regs.af_ = 0xFF00,
+                6 => machine.cpu.regs.ix = 0x3FFF,
+                7 => machine.cpu.regs.ix = 0xFFFE,
+                8 => machine.cpu.regs.sp = 0x3FFF,
+                9 => machine.cpu.regs.sp = 0xFFFF,
+                10 => machine.poke(0xFF00, 0).unwrap(),
+                11 => machine.cpu.regs.ix = 0xFF02,
+                12 => machine.cpu.regs.af = 0,
+                13 => machine.cpu.regs.af_ |= u16::from(flag::Z),
+                14 => machine.cpu.regs.iff1 = true,
+                15 => machine.cpu.regs.ei_pending = true,
+                16 => machine.cpu.regs.halted = true,
+                17 => machine.key(Key::Space, true),
+                _ => unreachable!(),
+            }
+            let before = machine.clone();
+            assert!(!try_assist(&mut machine).0, "scenario {scenario} assisted");
+            assert!(machine == before, "scenario {scenario} mutated state");
+        }
+    }
 
     fn interrupt_ready_machine(tstates: u64) -> Machine {
         let mut machine = Machine::new([0; ROM_SIZE]);
@@ -985,9 +1201,9 @@ mod tests {
 
     #[test]
     fn cpu_reads_the_selected_keyboard_half_rows_through_the_bus() {
-        assert_eq!(read_keyboard_row(0xFD, &[Key::A]), 0xFE);
-        assert_eq!(read_keyboard_row(0xFC, &[Key::A, Key::Q]), 0xFE);
-        assert_eq!(read_keyboard_row(0xFD, &[]), 0xFF);
+        assert_eq!(read_keyboard_row(0xFD, &[Key::A]), 0xBE);
+        assert_eq!(read_keyboard_row(0xFC, &[Key::A, Key::Q]), 0xBE);
+        assert_eq!(read_keyboard_row(0xFD, &[]), 0xBF);
     }
 
     #[test]
@@ -1300,7 +1516,7 @@ mod tests {
                 breakpoint_id: input_id,
                 kind: AccessKind::PortInput,
                 address: 0x00FE,
-                value: 0xFF,
+                value: 0xBF,
                 instruction_address: 0x4000,
             })
         );

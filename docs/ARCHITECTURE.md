@@ -142,16 +142,50 @@ sketched above; no private fields or sidecars extend the standard formats.
 
 ## Tape architecture
 
-Tape deck is a state machine producing the EAR level as a function of the T-state. Three load modes:
+The implemented `tape::Deck` streams validated TAP blocks through pilot, sync, data, final-edge
+settling and pause phases; it does not allocate a pulse array. `advance` consumes emulated T-states
+and preserves remainders across every boundary. Status reports zero-based block/raw-byte indices,
+phase and elapsed/total block T-states (including the one-second pause). Default mode is accelerated.
+Insertion, rewind and valid block selection stop at a pilot start. Stop retains cursor state;
+Play resumes it, while absent/stopped/completed media expose low EAR. End of tape never wraps.
+
+`Machine::tape()` / `tape_mut()` expose the deck. All CPU bus ticks advance it, including
+internal/memory/I/O cycles; debugger peek/poke and paused execution do not. Even-port reads
+replace only keyboard bit 6 with EAR; idle input with no keys is intentionally `0xBF`.
+Odd ports and the standalone keyboard matrix API are unchanged. Portable capture does not
+touch transport; successful restore preserves media/mode but stops and rewinds. Invalid
+snapshots leave the whole machine, including the deck, unchanged.
+
+Core instant assistance recognizes the immutable original 48K ROM once by full-image fingerprint
+and verified loader bytes. It runs only at the post-setup wait point for a safe matching block
+still in pilot phase. Eligibility is read-only; LOAD writes through the existing machine bus,
+VERIFY performs no writes, and only the assisted block is skipped. Actual RET and cleanup execute
+afterward, preserving return-PC breakpoints. Single steps, trace, bus watchpoints and pending
+interrupts keep real instruction execution. See [identity, ABI and fidelity](ROMS.md).
+
+Session clients use `InsertTape`, `PlayTape`, `StopTape`, `RewindTape`, `SelectTapeBlock`,
+`SetTapeMode` and `GetTape` through `Session::command`. `Reply::Tape(TapeInfo)` contains
+metadata and position from one boundary, without copying payloads. Published session snapshots
+include cheap `TapeStatus`. No transport command resumes a paused CPU or cancels an active
+debugger target. `Session::load_tape(path)` / `read_tape_file(path)` bound file reads to
+16 MiB plus one overflow byte before parsing; the parser also caps blocks at 4,096.
+Errors identify the path and leave existing media/program untouched.
+
+The existing worker skips frame-deadline waits only while running with accelerated playback.
+It still services commands between bounded batches and publishes completed frames. Mode changes
+require Stop; stop/end/pause/restore transitions rebase the deadline instead of catching up or
+waiting on an accelerated future deadline. Instant fallback retains ordinary pacing.
+Unused speaker transitions are discarded during uncapped batches (including the transition out);
+ordinary event behavior is unchanged. This temporary M7 policy is not audible output; M8 must
+route/mute audio appropriately. There is no new tape or pacing thread.
 
 | Mode | Behaviour | Shows loading screen/border? |
 |---|---|---|
 | `realtime` | pulses at true speed | yes, as on hardware |
 | `accelerated` (default) | same pulses, but while the deck is playing the session runs uncapped and mutes audio | yes (the real ROM loader runs) |
-| `instant` | trap at LD-BYTES entry copies the block directly | result appears when the block is loaded |
+| `instant` | guarded successful ROM LOAD/VERIFY after real setup, otherwise realtime pulses | assisted blocks skip progressive effects |
 
-`instant` falls back to real-time if the loader is not the ROM loader (turbo/custom loaders). TAP saving traps SA-BYTES and
-appends blocks to an in-memory TAP; EAR/MIC capture for custom savers comes later.
+TAP saving/SA-BYTES trapping remains M10; EAR/MIC capture for custom savers comes later.
 
 ## Input and output streaming
 

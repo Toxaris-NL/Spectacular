@@ -193,6 +193,10 @@ pub(crate) enum StepOverKind {
 }
 
 impl DebuggerRun {
+    pub(crate) fn is_single_step(&self) -> bool {
+        self.kind == RunKind::StepOver(StepOverKind::Single)
+    }
+
     pub(crate) fn until(address: u16) -> Self {
         Self {
             instruction_address: address,

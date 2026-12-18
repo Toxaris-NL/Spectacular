@@ -5,7 +5,10 @@ use crate::{
 use iced::{
     event::{self, Event},
     keyboard::{key, Event as KeyboardEvent, Key},
-    widget::{button, column, container, image, operation, row, scrollable, text, text_input},
+    widget::{
+        button, column, container, image, operation, progress_bar, row, scrollable, text,
+        text_input,
+    },
     window, ContentFit, Element, Fill, FillPortion, Subscription, Task,
 };
 use rfd::FileDialog;
@@ -15,7 +18,7 @@ use spectacular_control::{
     rom::load_48k_rom,
     session::{
         Command, MemoryDumpFormat, Register16, Register8, RegisterBool, Reply, Session,
-        SessionError, SessionSnapshot, SnapshotFormat,
+        SessionError, SessionSnapshot, SnapshotFormat, TapeBlockInfo,
     },
 };
 use spectacular_core::{
@@ -23,6 +26,7 @@ use spectacular_core::{
         AccessKind, BreakpointId, BreakpointInfo, BreakpointKind, DisassemblyLine, TraceEntry,
     },
     input_queue::InputError,
+    tape::{LoadMode, Transport},
     ula::{BorderSize, Framebuffer},
     z80::Regs,
 };
@@ -70,6 +74,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
 #[derive(Debug, Clone)]
 enum Message {
+    TapeCommand(Command),
     Refresh,
     WindowOpened(window::Id),
     UiEvent(Event),
@@ -104,6 +109,7 @@ enum Message {
 }
 
 struct SpectacularApp {
+    tape_blocks: Vec<TapeBlockInfo>,
     session: Option<Session>,
     mapper: HostKeyMapper,
     snapshot: SessionSnapshot,
@@ -138,6 +144,7 @@ impl SpectacularApp {
         let registers = read_registers(&session)?;
         let image = framebuffer_image(&snapshot.framebuffer, true)?;
         let mut app = Self {
+            tape_blocks: Vec::new(),
             session: Some(session),
             mapper,
             snapshot,
@@ -168,7 +175,40 @@ impl SpectacularApp {
         app.refresh_disassembly();
         app.refresh_breakpoints();
         app.read_memory();
+        app.refresh_tape();
         Ok(app)
+    }
+
+    fn refresh_tape(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            self.report_error("session worker stopped");
+            return;
+        };
+        match session.command(Command::GetTape) {
+            Ok(Reply::Tape(info)) => {
+                self.snapshot.tape = info.status;
+                self.tape_blocks = info.blocks;
+            }
+            Ok(reply) => self.report_error(format!("unexpected tape metadata reply: {reply:?}")),
+            Err(error) => self.report_error(error),
+        }
+    }
+
+    fn tape_command(&mut self, command: Command) {
+        let result = self
+            .session
+            .as_ref()
+            .ok_or(spectacular_control::session::CommandError::WorkerStopped)
+            .and_then(|session| session.command(command));
+        match result {
+            Ok(Reply::Completed) => {
+                self.error = None;
+                self.refresh();
+                self.refresh_tape();
+            }
+            Ok(reply) => self.report_error(format!("unexpected tape command reply: {reply:?}")),
+            Err(error) => self.report_error(error),
+        }
     }
 
     fn refresh(&mut self) {
@@ -579,7 +619,8 @@ impl SpectacularApp {
     fn open_listing(&mut self) {
         let path = FileDialog::new()
             .set_title("Open Spectrum file")
-            .add_filter("Spectrum files", &["txt", "sna", "z80"])
+            .add_filter("Spectrum files", &["txt", "sna", "z80", "tap"])
+            .add_filter("TAP tapes", &["tap"])
             .add_filter("Snapshots", &["sna", "z80"])
             .add_filter("BASIC listings", &["txt"])
             .pick_file();
@@ -591,6 +632,7 @@ impl SpectacularApp {
             return;
         };
         match load_file(path) {
+            Ok(ImportedFile::Tape(tape)) => self.tape_command(Command::InsertTape(tape)),
             Ok(ImportedFile::Snapshot(snapshot)) => {
                 let result = self
                     .session
@@ -718,6 +760,7 @@ fn route_ui_event(event: Event, status: event::Status, _: window::Id) -> Option<
 
 fn update(app: &mut SpectacularApp, message: Message) -> Task<Message> {
     match message {
+        Message::TapeCommand(command) => app.tape_command(command),
         Message::Refresh => app.refresh(),
         Message::WindowOpened(id) => app.window_id = Some(id),
         Message::UiEvent(event @ Event::Keyboard(_)) => {
@@ -791,6 +834,108 @@ fn update(app: &mut SpectacularApp, message: Message) -> Task<Message> {
     Task::none()
 }
 
+fn tape_block_label(index: usize, block: &TapeBlockInfo) -> String {
+    let description = if let Some(header) = &block.header {
+        let name: String = header
+            .name
+            .iter()
+            .flat_map(|byte| std::ascii::escape_default(*byte))
+            .map(char::from)
+            .collect();
+        format!(
+            "{:?} \"{name}\" len {} params {:04X}/{:04X}",
+            header.kind, header.data_length, header.param1, header.param2
+        )
+    } else {
+        format!("flag {:02X}, {} raw bytes", block.flag, block.raw_length)
+    };
+    format!(
+        "{}: {description}{}",
+        index + 1,
+        if block.checksum_valid {
+            ""
+        } else {
+            " [bad XOR checksum]"
+        }
+    )
+}
+
+fn tape_panel(app: &SpectacularApp) -> Element<'_, Message> {
+    let tape = app.snapshot.tape;
+    if matches!(tape.transport, Transport::NoTape | Transport::Empty) {
+        return column![
+            text(format!("Tape: {:?}", tape.transport)).size(18),
+            text("Open or drop a .tap file, enter LOAD \"\", then Play.").size(14),
+        ]
+        .spacing(4)
+        .into();
+    }
+    let playing = tape.transport == Transport::Playing;
+    let position = if tape.block_index < tape.block_count {
+        format!("block {}/{}", tape.block_index + 1, tape.block_count)
+    } else {
+        "end of tape".to_owned()
+    };
+    let progress = if tape.transport == Transport::EndOfTape {
+        1.0
+    } else {
+        tape.elapsed_tstates as f32 / tape.total_tstates.max(1) as f32
+    };
+    let mut modes = row![].spacing(6);
+    for mode in [LoadMode::Realtime, LoadMode::Accelerated, LoadMode::Instant] {
+        modes = modes.push(
+            button(text(format!("{mode:?}"))).on_press_maybe(
+                (!playing && tape.mode != mode)
+                    .then_some(Message::TapeCommand(Command::SetTapeMode(mode))),
+            ),
+        );
+    }
+    let mut panel = column![
+        text(format!("Tape: {:?} / {:?}", tape.mode, tape.transport)).size(18),
+        modes,
+        row![
+            button("Play").on_press_maybe(
+                (tape.transport == Transport::Stopped)
+                    .then_some(Message::TapeCommand(Command::PlayTape))
+            ),
+            button("Stop")
+                .on_press_maybe(playing.then_some(Message::TapeCommand(Command::StopTape))),
+            button("Rewind").on_press(Message::TapeCommand(Command::RewindTape)),
+        ]
+        .spacing(6),
+        text(format!(
+            "{position}, {:?}, byte {} | {} / {} T-states",
+            tape.phase, tape.byte_index, tape.elapsed_tstates, tape.total_tstates
+        ))
+        .size(14),
+        progress_bar(0.0..=1.0, progress).girth(6),
+    ]
+    .spacing(4);
+    if !app.snapshot.running && playing {
+        panel = panel.push(text("CPU paused: press Run to advance the tape.").size(14));
+    }
+    if tape.mode == LoadMode::Instant {
+        panel = panel.push(text(
+            "Instant requires the recognized ROM loader and skips progressive effects; otherwise realtime pulses."
+        ).size(14));
+    }
+    let mut blocks = column![].spacing(2);
+    for (index, block) in app.tape_blocks.iter().enumerate() {
+        let marker = if index == tape.block_index {
+            "> "
+        } else {
+            "  "
+        };
+        blocks = blocks.push(
+            button(text(format!("{marker}{}", tape_block_label(index, block))).size(13))
+                .on_press(Message::TapeCommand(Command::SelectTapeBlock { index })),
+        );
+    }
+    panel
+        .push(scrollable(blocks).height((app.tape_blocks.len().min(3) * 32) as f32))
+        .into()
+}
+
 fn view(app: &SpectacularApp) -> Element<'_, Message> {
     let toolbar = row![
         button("Aspect").on_press(Message::ToggleAspect),
@@ -822,8 +967,12 @@ fn view(app: &SpectacularApp) -> Element<'_, Message> {
             })
             .filter_method(image::FilterMethod::Nearest),
     )
-    .width(FillPortion(3))
+    .width(Fill)
     .height(Fill);
+    let display = column![screen, tape_panel(app)]
+        .spacing(8)
+        .width(FillPortion(3))
+        .height(Fill);
 
     let stop = app.snapshot.debug_stop.as_ref().map_or_else(
         || "No debugger stop".to_owned(),
@@ -1055,7 +1204,7 @@ fn view(app: &SpectacularApp) -> Element<'_, Message> {
         .width(FillPortion(2))
         .height(Fill);
 
-    container(column![toolbar, row![screen, debugger].spacing(10).height(Fill)].spacing(10))
+    container(column![toolbar, row![display, debugger].spacing(10).height(Fill)].spacing(10))
         .padding(12)
         .width(Fill)
         .height(Fill)
@@ -1243,6 +1392,120 @@ mod tests {
     use super::*;
     use spectacular_control::config::KeyboardConfig;
     use spectacular_core::{machine::Machine, memory::ROM_SIZE};
+
+    #[test]
+    fn tape_header_labels_escape_binary_names_and_show_metadata_and_checksum_warning() {
+        let block = TapeBlockInfo {
+            flag: 0,
+            raw_length: 19,
+            checksum_valid: false,
+            header: Some(spectacular_core::formats::tap::Header {
+                kind: spectacular_core::formats::tap::HeaderType::Code,
+                name: [b'A', 0xFF, b'\n', 0, b' ', b' ', b' ', b' ', b' ', b' '],
+                data_length: 6912,
+                param1: 0x4000,
+                param2: 0x8000,
+            }),
+        };
+        let label = tape_block_label(0, &block);
+        assert!(label.contains("Code \"A\\xff\\n\\x00"));
+        assert!(label.contains("6912"));
+        assert!(label.contains("4000/8000"));
+        assert!(label.contains("bad XOR checksum"));
+        assert!(!label.contains('\n'));
+        assert_eq!(block.header.unwrap().name[1], 0xFF);
+    }
+
+    #[test]
+    fn tape_open_drop_cancel_errors_and_controls_preserve_program_state() {
+        let session = Session::spawn([0; ROM_SIZE]).unwrap();
+        let mut app =
+            SpectacularApp::new(session, HostKeyMapper::new(KeyboardConfig::default())).unwrap();
+        let before = app
+            .session
+            .as_ref()
+            .unwrap()
+            .command(Command::CaptureSnapshot)
+            .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("spectacular-gui-tape-{}.TaP", std::process::id()));
+        std::fs::write(&path, [3, 0, 0xFF, 0x42, 0xBD, 2, 0, 0x55, 0]).unwrap();
+        let _ = update(
+            &mut app,
+            Message::UiEvent(Event::Window(window::Event::FileDropped(path.clone()))),
+        );
+        assert!(app.error.is_none());
+        assert_eq!(app.tape_blocks.len(), 2);
+        assert!(!app.tape_blocks[1].checksum_valid);
+        assert_eq!(app.snapshot.tape.transport, Transport::Stopped);
+        assert!(!app.snapshot.running);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .command(Command::CaptureSnapshot)
+                .unwrap(),
+            before
+        );
+        let metadata = app.tape_blocks.clone();
+        app.open_path(None);
+        std::fs::write(&path, [3, 0, 0xFF]).unwrap();
+        app.open_path(Some(&path));
+        assert!(app
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(&path.display().to_string()));
+        assert_eq!(app.tape_blocks, metadata);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .command(Command::CaptureSnapshot)
+                .unwrap(),
+            before
+        );
+        let _ = update(&mut app, Message::TapeCommand(Command::PlayTape));
+        assert_eq!(app.snapshot.tape.transport, Transport::Playing);
+        assert!(!app.snapshot.running);
+        let _ = update(
+            &mut app,
+            Message::TapeCommand(Command::SetTapeMode(LoadMode::Instant)),
+        );
+        assert!(app.error.is_some());
+        assert_eq!(app.snapshot.tape.mode, LoadMode::Accelerated);
+        let _ = update(&mut app, Message::TapeCommand(Command::StopTape));
+        let _ = update(
+            &mut app,
+            Message::TapeCommand(Command::SetTapeMode(LoadMode::Instant)),
+        );
+        assert!(app.error.is_none());
+        assert_eq!(app.snapshot.tape.mode, LoadMode::Instant);
+        let _ = update(
+            &mut app,
+            Message::TapeCommand(Command::SelectTapeBlock { index: 1 }),
+        );
+        assert_eq!(app.snapshot.tape.block_index, 1);
+        let _ = update(&mut app, Message::TapeCommand(Command::RewindTape));
+        assert_eq!(app.snapshot.tape.block_index, 0);
+        let _ = update(&mut app, Message::TapeCommand(Command::PlayTape));
+        for _ in 0..500 {
+            app.session.as_ref().unwrap().run_frame().unwrap();
+        }
+        app.session
+            .as_ref()
+            .unwrap()
+            .command(Command::GetTape)
+            .unwrap();
+        app.refresh();
+        assert_eq!(app.snapshot.tape.transport, Transport::EndOfTape);
+        let _ = update(&mut app, Message::TapeCommand(Command::PlayTape));
+        assert!(app.error.as_deref().unwrap().contains("end of tape"));
+        let _ = update(&mut app, Message::TapeCommand(Command::RewindTape));
+        assert_eq!(app.snapshot.tape.transport, Transport::Stopped);
+        assert_eq!(app.snapshot.tape.block_index, 0);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn snapshot_open_drop_save_and_cancellation_use_session_state() {
