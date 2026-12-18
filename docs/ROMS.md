@@ -36,4 +36,7 @@ Two 16K ROMs: ROM 0 (editor/128 BASIC) and ROM 1 (48K BASIC). Same trap approach
 
 ## Where ROMs are loaded from
 
-Path in `spectacular.toml`, overridable with `--rom`. Never embed a ROM in the binary without a licence decision.
+Path in `spectacular.toml`, overridable with `--rom`. Configured relative paths are resolved from the
+config file's directory; `--rom` paths are relative to the current working directory. Without a
+config file, the default is `roms/spec48.rom` relative to the current working directory. Never embed
+a ROM in the binary without a licence decision.

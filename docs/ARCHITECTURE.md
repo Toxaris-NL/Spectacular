@@ -15,10 +15,10 @@ spectacular-formats   (no deps)           bytes <-> structs: tap, tzx, sna, z80,
 spectacular-core      -> formats          Z80, bus, memory, ULA, keyboard, joystick, beeper log,
                                           tape deck, machine, debugger, input queue, snapshots
 spectacular-text      -> core             screen -> text (glyph match), optional OCR
-spectacular-control   -> core, formats,   Command/Reply types, Session thread, JSON-RPC server,
-                         text             image encoding (png/jpg/gif), config
+spectacular-control   -> core, text       Command/Reply types, Session thread, JSON-RPC server,
+                                          image encoding (png/jpg/gif), config
 spectacular-cli       -> control          `spectacular` headless binary
-spectacular-gui       -> control          `spectacular-gui` egui app
+spectacular-gui       -> control, core,   `spectacular-gui` native software-rendered app
 ```
 
 Dependency direction only goes down the list. The core never depends on control, cli, or gui.
@@ -32,7 +32,9 @@ Dependency direction only goes down the list. The core never depends on control,
 | text | optional OCR backend behind a cargo feature (`ocrs` or Tesseract bindings) |
 | control | `serde`, `serde_json`, `toml`, `image` (png/jpeg), `gif`, `thiserror` optional |
 | cli | `clap`, `anyhow` |
-| gui | `eframe`/`egui`, `cpal`, `gilrs`, `rfd`, `anyhow` |
+| gui | `iced` (tiny-skia renderer), `winit`, `softbuffer`, `cpal`, `gilrs`, `rfd`, `anyhow` |
+
+The workspace minimum Rust version is 1.100.1, as requested for this project. CI checks the workspace against this minimum and current stable Rust. Iced 0.14 itself supports an older Rust version.
 
 ### Core module layout (target)
 
@@ -43,7 +45,7 @@ spectacular-core/src/
   z80/              mod.rs (Regs, flags), cpu.rs (execute), decode.rs (x/y/z/p/q), alu.rs, disasm.rs
   memory.rs         48K map (ROM write-protected), later 128K banking; peek/poke
   ula.rs            frame timing, interrupt, video rendering, border, flash, port 0xFE
-  keyboard.rs       8x5 matrix, host-independent Key enum
+  keyboard.rs       8x5 active-low port 0xFE matrix, host-independent Key enum
   joystick.rs       Kempston port; Sinclair 1/2 and Cursor injected into the keyboard matrix
   beeper.rs         EAR/MIC toggle events with T-state stamps
   tape/             deck.rs (pulse player/recorder), traps.rs (LD-BYTES, SA-BYTES), model.rs (blocks)
@@ -85,8 +87,8 @@ impl Machine {
 ## Application architecture
 
 ```
-        spectacular-gui (egui)                spectacular (cli)         remote script
-   screen | debugger | keyboard | tape UI     headless runner         (TCP/stdio JSON-RPC)
+        spectacular-gui (winit/softbuffer)    spectacular (cli)         remote script
+          screen | keyboard                  headless runner         (TCP/stdio JSON-RPC)
               │                                    │                         │
               └──────────────── Command channel ───┴─────────────────────────┘
                                       │
@@ -101,12 +103,25 @@ impl Machine {
 
 - **Commands** are an enum (`Command::Poke { addr, value }`, `Command::Type { text, .. }`, ...) with request ids.
   The JSON-RPC server maps JSON onto the same enum. The GUI sends the same commands.
+- **Session.** `spectacular-control::Session` owns the `Machine` on one worker thread. Clients send
+  typed input/frame commands and read a latest-state snapshot; the core remains single-threaded and
+  does not know about wall-clock pacing or the GUI.
+- **Debugger memory dumps.** `Command::ReadMemoryRange` snapshots a non-empty range of 1–65,536
+  bytes in ascending address order; ranges that wrap past `0xFFFF` are rejected. `Session::dump_memory`
+  uses that command, then writes either the exact bytes (`MemoryDumpFormat::Raw`) or uppercase
+  hexadecimal rows (`MemoryDumpFormat::Hex`, 16 bytes per row, four-digit row address and a final
+  newline). For example, `session.dump_memory("ram.hex", 0x4000, 0x100, MemoryDumpFormat::Hex)`
+  writes 256 bytes beginning at `0x4000`. File I/O stays outside the core and failures identify the
+  destination path.
 - **Pacing.** Real-time mode: sleep to 50.08 Hz (or follow the audio buffer fill). Uncapped mode (headless, accelerated
   tape loading): run frames back to back, no audio. The core never knows.
 - **Audio.** The core emits beeper toggle events with T-state stamps. The GUI resamples (band-limited, blip-buf style)
   into a `cpal` ring buffer.
 - **Frames.** The session publishes the latest framebuffer for the GUI. Remote clients request screenshots on demand.
-- **Config** (`spectacular.toml`): ROM paths, load mode, key mapping, joystick bindings, palette, window options.
+- **Config** (`spectacular.toml`): the control layer parses shared ROM and keyboard settings; keyboard
+  mode defaults to symbolic and is selected with `[input].keyboard_mode`. The same section accepts
+  key overrides, for example `[input.overrides]` with `Backspace = ["CapsShift", "Num0"]`. Display
+  aspect and border toggles remain window state.
 
 ## Tape architecture
 
@@ -123,9 +138,9 @@ appends blocks to an in-memory TAP; EAR/MIC capture for custom savers comes late
 
 ## Input and output streaming
 
-- **Input:** `type_text` is a frame-based queue of key events with hold/gap lengths; the shifted-key logic is generated from
-  a text-to-keys table. A *wait-for-key-request* trigger fires when the ROM is polling for input (KEY-INPUT trap or
-  repeated port 0xFE polling with a keyboard read pattern), so scripts do not rely on fixed delays.
+- **Input:** `type_text` is a frame-based queue of key chords with three hold frames and two gap frames by default;
+  shifted keys, symbols, and BASIC keyword entry are generated from a text-to-keys table. The 48K machine exposes a
+  key-request signal at the ROM input routine; scripted clients can wait for it rather than guess a startup delay.
 - **Output:** (1) print hook on `RST 0x10` captures character codes exactly; (2) screen-to-text by matching 8x8 cells against the
   active font (CHARS system variable); (3) optional OCR; (4) images: SCR, PNG, JPG, GIF (frame recorder).
 

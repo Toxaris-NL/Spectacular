@@ -48,8 +48,78 @@ Memory SHALL be dumpable as raw binary, hex text, SCR, and as a full-state Z80 v
 - **THEN** the file loads into the emulator and resumes identically
 
 ### Requirement: Disassembly
-Disassembly SHALL work around PC and any address, with labels from a user symbol file (optional).
+Disassembly SHALL work around PC and any address, with labels from a user symbol file (optional). It SHALL display readable Z80 mnemonics and operands, instruction addresses, and encoded bytes when decoding succeeds.
 
 #### Scenario: Around PC
 - **WHEN** disassembly is requested at PC
 - **THEN** lines before and after are shown with the current line marked
+
+#### Scenario: Readable instruction
+- **WHEN** the debugger displays a decodable Z80 instruction
+- **THEN** it shows its address, bytes, mnemonic, and operands in the existing disassembler's format
+
+#### Scenario: Undecodable bytes
+- **WHEN** an instruction cannot be decoded within the address space
+- **THEN** the debugger reports the failure and remains usable without advancing emulated time
+
+### Requirement: Debugger register and memory commands
+The session SHALL provide typed commands and replies for reading and editing registers and memory, both while paused and while running. Commands SHALL be applied serially at safe execution boundaries.
+
+#### Scenario: Register edit
+- **WHEN** a client sets a valid register value and reads it back
+- **THEN** the reply contains the updated value without executing an instruction
+
+#### Scenario: Protected ROM
+- **WHEN** a debugger write targets ROM
+- **THEN** it reports that the write was rejected and leaves ROM unchanged
+
+### Requirement: M5 execution control
+Clients SHALL be able to pause, resume, step one instruction, step over CALL, RST and DJNZ, and run until a requested address, with an observable stop reason. Long-running commands SHALL remain interruptible.
+
+#### Scenario: Step at breakpoint
+- **WHEN** a client steps while stopped at a PC breakpoint
+- **THEN** one instruction executes without immediately re-triggering that same breakpoint
+
+#### Scenario: Break during step-over
+- **WHEN** another breakpoint or watchpoint fires before the step-over target
+- **THEN** execution stops and reports that event instead of silently passing it
+
+#### Scenario: Cancel run-until
+- **WHEN** the target is not reached and a pause is requested
+- **THEN** execution stops at an instruction boundary and reports the pause
+
+### Requirement: M5 bus watchpoints
+PC breakpoints SHALL stop before the matching instruction. Memory-read, memory-write, port-input and port-output watchpoints SHALL observe CPU bus accesses and report the first matching access after the current instruction completes.
+
+#### Scenario: Watchpoint versus debugger access
+- **WHEN** a CPU write and then a debugger poke target a watched address
+- **THEN** the CPU write reports a watchpoint hit and the debugger poke does not
+
+#### Scenario: Resume from PC breakpoint
+- **WHEN** execution resumes from a PC breakpoint
+- **THEN** the stopped instruction can execute once before that breakpoint is considered again
+
+### Requirement: Conditional breakpoint expressions
+Breakpoint and watchpoint conditions SHALL support register and flag values, side-effect-free memory reads, integer literals, comparisons, parentheses, and AND, OR, and NOT. Invalid expressions SHALL be rejected with a useful error before installation.
+
+#### Scenario: Conditional hit
+- **WHEN** a matching breakpoint has condition `A == 1 AND [0x4000] != 0`
+- **THEN** it stops only if both comparisons are true at the documented evaluation boundary
+
+#### Scenario: Invalid condition
+- **WHEN** a client submits a malformed expression or unknown register
+- **THEN** it receives an error and no partial breakpoint is installed
+
+### Requirement: Bounded instruction trace
+When tracing is enabled, the debugger SHALL retain a bounded ring of executed instruction addresses, bytes, and register states, and allow clients to retrieve it without advancing the machine.
+
+#### Scenario: Trace wraps
+- **WHEN** more instructions execute than the configured capacity
+- **THEN** the newest entries are returned in execution order and the oldest entries are discarded
+
+### Requirement: M5 memory dumps
+Clients SHALL be able to export a specified memory range as raw bytes or readable hexadecimal text through debugger commands. Invalid ranges and file-write failures SHALL be reported.
+
+#### Scenario: Matching raw and hexadecimal dumps
+- **WHEN** the same memory range is dumped in both formats
+- **THEN** the hexadecimal text represents the same bytes and their addresses in order

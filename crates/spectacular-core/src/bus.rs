@@ -24,7 +24,10 @@ pub struct FlatBus {
 
 impl Default for FlatBus {
     fn default() -> Self {
-        Self { mem: Box::new([0; 65536]), tstates: 0 }
+        Self {
+            mem: Box::new([0; 65536]),
+            tstates: 0,
+        }
     }
 }
 

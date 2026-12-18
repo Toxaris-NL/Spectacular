@@ -1,6 +1,7 @@
 [package]
 name = "spectacular-gui"
-description = "Spectacular desktop GUI (egui)."
+description = "Spectacular native desktop GUI."
+default-run = "spectacular-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +14,14 @@ workspace = true
 name = "spectacular-gui"
 path = "src/main.rs"
 
+[[bin]]
+name = "spectacular-gui-legacy"
+path = "src/legacy_main.rs"
+
 [dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "image-without-codecs", "thread-pool", "x11", "wayland"] }
+softbuffer = { version = "=0.4.8", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
 spectacular-core = { path = "../spectacular-core" }
 spectacular-control = { path = "../spectacular-control" }
-# eframe, cpal, gilrs, rfd are added in milestone 4 (see docs/ARCHITECTURE.md)
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+rfd = "=0.15.4"

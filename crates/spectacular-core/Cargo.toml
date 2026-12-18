@@ -8,6 +8,3 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
-
-[dependencies]
-spectacular-formats = { path = "../spectacular-formats" }

@@ -1,0 +1,8 @@
+- importing listings fail (letters interpretted as commands, newline not really detected as probably require hard \n)
+- virtual keyboard
+- adjust mapping of keys for keyboard (e.g. left shift/right shift)
+- in the debugger also show interpretated assembler to give more information what is happening
+- incorporate rom in build
+- make a selection possible in gui to select the ROM to be used
+- support currah speech
+- add https://github.com/ZXSpectrumVault to sources for information

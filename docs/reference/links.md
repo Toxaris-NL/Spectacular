@@ -14,6 +14,9 @@
 - Fuse core tests: https://github.com/fuse-emulator/fuse (z80/tests/)
 - zexdoc/zexall: Z80 instruction exerciser (supplied by you)
 
+## Emulator implementations
+- rustzx: https://github.com/rustzx/rustzx (ZX Spectrum emulator written in Rust).
+
 ## Spectrum
 - World of Spectrum FAQ reference section (file formats, hardware): https://worldofspectrum.org/faq/reference/
   - TZX format: https://worldofspectrum.org/TZXformat.html **(verify URL; the spec is also mirrored by other sites)**

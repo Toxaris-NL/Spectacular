@@ -10,14 +10,18 @@ The framebuffer SHALL show the 256x192 bitmap with attributes (ink, paper, brigh
 
 #### Scenario: Boot screen
 - **WHEN** the 48K ROM has booted
-- **THEN** the screenshot equals the stored reference PNG pixel for pixel
+- **THEN** the copyright text `(c) 1982 Sinclair Research Ltd` is visible and the screenshot equals the stored reference PNG pixel for pixel
 
 ### Requirement: Border
-The border colour SHALL follow writes to port 0xFE bits 0-2, with the visible size configurable (default 48 left/right, 48 top, 56 bottom).
+Writes to any port with bit 0 reset SHALL update border colour from bits 0-2, MIC output from bit 3, and speaker output from bit 4. Speaker transitions SHALL be recorded with their frame T-state. The visible border size SHALL be configurable (default 48 left/right, 48 top, 56 bottom).
 
 #### Scenario: Border stripe
 - **WHEN** the CPU changes the border colour mid-frame
 - **THEN** the change appears at the corresponding framebuffer line and approximate column
+
+#### Scenario: MIC and speaker outputs
+- **WHEN** the CPU writes values with different bits 3 and 4 to port 0xFE
+- **THEN** the MIC and speaker output levels follow those bits and speaker transitions are timestamped
 
 ### Requirement: Flash
 Flash attributes SHALL swap ink and paper every 16 frames.
@@ -34,8 +38,8 @@ The palette SHALL be configurable with defaults of normal intensity about 0xD7 a
 - **THEN** the pixel is (0,0,0)
 
 ### Requirement: Headless rendering
-Rendering SHALL be available without any window.
+The headless CLI SHALL render the 48K framebuffer without a window and write it as a PNG after the requested number of frames.
 
 #### Scenario: CLI screenshot
-- **WHEN** `spectacular run --frames 200 --screenshot out.png` runs
+- **WHEN** `spectacular run --rom <file> --frames 200 --screenshot out.png` runs with a valid 48K ROM
 - **THEN** a PNG of the framebuffer is written

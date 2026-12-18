@@ -1,5 +1,5 @@
 //! File formats. Pure functions from bytes to structs and back. Defensive: never panic on bad input.
-//! Modules arrive with their milestones (see docs/BUILD_ORDER.md): `sna`, `z80`, `tap`, `tzx`, `scr`.
+//! TAP, TZX, SNA, Z80, and SCR modules arrive with later milestones (see docs/BUILD_ORDER.md).
 
 use std::fmt;
 

@@ -29,7 +29,7 @@ Done when:
 
 Note: build the `contend` and `tick` calls into the CPU now even though contention arrives later.
 
-## M2. Machine, memory, ROM, ULA, headless PNG  [ ]
+## M2. Machine, memory, ROM, ULA, headless PNG  [x]
 
 Specs: `memory-map`, `ula-video`, `bus-timing`.  Reference: `docs/reference/spectrum48k.md`.
 
@@ -43,7 +43,7 @@ Done when:
 - `z80test` `z80full.tap`/`z80doc.tap` can be started later via M7; for now a hand-built test program in RAM passes.
 - Frame length test: `run_frame` consumes exactly 69,888 T-states (within one instruction overshoot rule defined in spec).
 
-## M3. Keyboard matrix, typing queue, scripted run  [ ]
+## M3. Keyboard matrix, typing queue, scripted run  [x]
 
 Specs: `keyboard`, `text-io` (input part).
 
@@ -53,23 +53,24 @@ Specs: `keyboard`, `text-io` (input part).
 
 Done when: running that command yields a screenshot showing `HI` printed (reference PNG), reproducibly.
 
-## M4. GUI window  [ ]
+## M4. GUI window  [x]
 
 Specs: `gui`, `config`.
 
-- eframe app; session thread; screen texture (scaled, nearest, aspect option, border option); 50 Hz pacing; host keyboard mapping
-  (positional and symbolic, TOML); file open dialog (`rfd`).
-- Windows and Linux builds.
+- winit window and softbuffer CPU surface; session thread; nearest-neighbour scaling with aspect and border options;
+  50 Hz pacing; host keyboard mapping (positional and symbolic, TOML); file open dialog (`rfd`).
+- Windows build and Linux cross-target compilation check; Linux linking and runtime remain unverified in this environment.
 
 Done when: BASIC can be used interactively; resizing and full screen work; keys map correctly incl. combos (Backspace, arrows, punctuation).
 
-## M5. Debugger core and panels  [ ]
+## M5. Debugger core and panels  [x]
 
 Specs: `debugger`.
 
 - Core: `peek`/`poke`, regs get/set, `step`, `step_over`, `run_until`, PC breakpoints, memory read/write watchpoints,
   port in/out breakpoints, conditional breakpoints (simple expression), trace ring buffer, disassembly around PC.
 - GUI panels: registers/flags, disassembly, memory hex view with live edit, breakpoint list, trace.
+- Widget toolkit: Iced 0.14 with tiny-skia software rendering (Rust 1.100.1+).
 - Memory dump: raw range to file, hex dump.
 
 Done when: break at a PC, step, edit memory while running (visible effect), resume; all operable through `Command`s as well as the GUI.

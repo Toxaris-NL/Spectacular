@@ -13,11 +13,15 @@ The machine SHALL map a 16K ROM at 0x0000-0x3FFF and 48K RAM at 0x4000-0xFFFF.
 - **THEN** the ROM content is unchanged
 
 ### Requirement: ROM loading
-The machine SHALL load a ROM image of exactly 16,384 bytes from the configured path and reject other sizes with an error.
+The machine SHALL load a ROM image of exactly 16,384 bytes from the configured path, allow `--rom` to override that path, and reject other sizes with an error.
 
 #### Scenario: Wrong size
 - **WHEN** the ROM file is 8,192 bytes
 - **THEN** machine creation fails with a ROM-size error naming the file
+
+#### Scenario: Command-line ROM override
+- **WHEN** `spectacular run --rom <file>` is used with a different ROM path in configuration
+- **THEN** the machine loads the 16 KiB image from `<file>`
 
 ### Requirement: Debug poke into ROM
 The debugger `poke` SHALL be able to modify ROM only when explicitly enabled by `rom_writable`.

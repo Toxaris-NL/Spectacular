@@ -17,3 +17,4 @@ path = "src/main.rs"
 spectacular-core = { path = "../spectacular-core" }
 spectacular-formats = { path = "../spectacular-formats" }
 spectacular-control = { path = "../spectacular-control" }
+clap = { version = "=4.5.61", features = ["derive"] }

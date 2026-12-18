@@ -15,7 +15,7 @@
 ## Timing (48K)
 
 - 3.5 MHz CPU. A frame is **312 lines x 224 T-states = 69,888 T-states** (~50.08 Hz).
-- T-state 0 of a frame: start of the frame. The ULA asserts INT for **32 T-states** from T-state 0. (**verify** with Fuse and the ULA documents)
+- T-state 0 of a frame: start of the frame. The ULA asserts INT for **32 T-states** from T-state 0, confirmed by Fuse's 48K timing table in [`libspectrum` `timings.c`](https://github.com/fuse-emulator/libspectrum/blob/master/timings.c).
 - First pixel line is at T-state 14336 (= 64 lines x 224). 192 display lines, then 56 bottom border lines.
 - Per line: 24 left border + 128 pixel area (256 px / 2) + 24 right border + 48 retrace = 224.
 - Typical output frame: 352 x 296 = 48 border left/right of 256 x 192, 48 border top, 56 bottom. Make the visible border size configurable.

@@ -1,4 +1,11 @@
-//! Z80 CPU. Milestone 1 fills this in: decode by bit fields, undocumented behaviour, disassembler.
+//! Z80 CPU state, execution, decoding, and disassembly.
+
+mod cpu;
+mod decode;
+mod disasm;
+
+pub use cpu::Cpu;
+pub use disasm::{disassemble, DisassembledInstruction};
 
 /// Flag bit masks in register F.
 pub mod flag {
@@ -12,6 +19,15 @@ pub mod flag {
     pub const Y: u8 = 0x20;
     pub const Z: u8 = 0x40;
     pub const S: u8 = 0x80;
+}
+
+/// External interrupt lines sampled by [`Cpu::step_with_interrupts`](crate::z80::Cpu::step_with_interrupts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterruptLines {
+    /// `Some(byte)` asserts INT and provides the data-bus byte for IM 0/2.
+    pub int_data: Option<u8>,
+    /// NMI input level; a rising edge requests one non-maskable interrupt.
+    pub nmi: bool,
 }
 
 /// Complete architectural register state, including the hidden registers that matter for accuracy.
@@ -31,6 +47,8 @@ pub struct Regs {
     pub pc: u16,
     pub i: u8,
     pub r: u8,
+    /// NMOS interrupt-related P/V flag latch set by `LD A,I` and `LD A,R`.
+    pub p: bool,
     /// Hidden WZ/MEMPTR register.
     pub wz: u16,
     pub iff1: bool,
